@@ -31,6 +31,7 @@
 
   const realOutputs = {};
   const retryPreviewOutputs = {};
+  let evolutionState = null;
   let selectedAgent = "brainstorm";
   let isPipelineRunning = false;
   let isRetrySimRunning = false;
@@ -863,9 +864,16 @@
 
       const st = agents[ws.id].status;
       const isSel = selectedAgent === ws.id;
+      const agLevel = evolutionState?.agents?.[ws.id]?.level || 1;
       const label = ws.label;
+      const lvlTag = `Lv.${agLevel}`;
+
+      ctx.font = "bold 12.5px 'Courier New', monospace";
       const tw = ctx.measureText(label).width;
-      const bw = tw + 24;
+      ctx.font = "bold 10.5px 'Courier New', monospace";
+      const lw = ctx.measureText(lvlTag).width + 8;
+
+      const bw = tw + lw + 28;
       const bh = 22;
       const bx = sp.x - bw / 2;
       const by = sp.y - bh / 2;
@@ -892,8 +900,23 @@
       ctx.arc(bx + 9, sp.y, 3.8, 0, Math.PI * 2);
       ctx.fill();
 
+      ctx.font = "bold 12.5px 'Courier New', monospace";
+      ctx.textAlign = "left";
       ctx.fillStyle = "#1e293b";
-      ctx.fillText(label, sp.x + 5, sp.y + 4.5);
+      ctx.fillText(label, bx + 17, sp.y + 4.5);
+
+      // Etichetă discretă de nivel `Lv.X` în dreapta plăcuței biroului
+      const pillX = bx + bw - lw - 5;
+      const pillY = sp.y - 7.5;
+      ctx.fillStyle = agLevel > 1 ? "#1e293b" : "#cbd5e1";
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, lw, 15, 3);
+      ctx.fill();
+
+      ctx.font = "bold 10px 'Courier New', monospace";
+      ctx.textAlign = "center";
+      ctx.fillStyle = agLevel > 1 ? "#fde047" : "#1e293b";
+      ctx.fillText(lvlTag, pillX + lw / 2, sp.y + 3.5);
     }
   }
 
@@ -1066,6 +1089,77 @@
     }
   }
 
+  function renderEvolutionUI() {
+    const agEvo = evolutionState?.agents?.[selectedAgent];
+    const lvlBadge = document.getElementById("inspectorLevelBadge");
+    const xpText = document.getElementById("evoXpText");
+    const statsText = document.getElementById("evoStatsText");
+    const xpFill = document.getElementById("evoXpFill");
+    const skillsEl = document.getElementById("evoSkillsList");
+    const lessonsSum = document.getElementById("evoLessonsSummary");
+    const lessonsList = document.getElementById("evoLessonsList");
+
+    const level = agEvo?.level || 1;
+    const totalXp = agEvo?.xp || 0;
+    const xpInLevel = agEvo?.xp_in_level ?? (totalXp % 100);
+    const xpNext = agEvo?.xp_for_next_level || 100;
+    const tasksDone = agEvo?.tasks_completed || 0;
+    const bugsFixed = agEvo?.bugs_caught_or_fixed || 0;
+    const skills = agEvo?.skills || [];
+    const lessons = evolutionState?.lessons_learned || [];
+
+    if (lvlBadge) {
+      lvlBadge.textContent = `Lv. ${level}`;
+    }
+    if (xpText) {
+      xpText.textContent = `⭐ Lv. ${level} • ${xpInLevel} / ${xpNext} XP (Total: ${totalXp} XP)`;
+    }
+    if (statsText) {
+      statsText.textContent = `Task-uri: ${tasksDone} • Bug-uri: ${bugsFixed}`;
+    }
+    if (xpFill) {
+      const pct = Math.max(0, Math.min(100, Math.round((xpInLevel / xpNext) * 100)));
+      xpFill.style.width = `${pct}%`;
+    }
+    if (skillsEl) {
+      if (skills.length > 0) {
+        skillsEl.innerHTML = skills
+          .map((s) => `<span class="skill-chip">🏅 ${escapeHtml(s)}</span>`)
+          .join("");
+      } else {
+        skillsEl.innerHTML = `<span class="skill-empty">Specializări: finalizează proiecte pentru a debloca abilități pe domenii!</span>`;
+      }
+    }
+    if (lessonsSum) {
+      lessonsSum.textContent = `🧠 Lecții învățate de echipă (${lessons.length})`;
+    }
+    if (lessonsList) {
+      if (lessons.length === 0) {
+        lessonsList.innerHTML = `<li>Nicio lecție salvată încă — memoria se populează după primul proiect!</li>`;
+      } else {
+        lessonsList.innerHTML = lessons
+          .slice(0, 6)
+          .map(
+            (l) =>
+              `<li><strong>[${escapeHtml(String(l.kind || "gen").toUpperCase())}]</strong> ${escapeHtml(l.rule || "")}</li>`
+          )
+          .join("");
+      }
+    }
+  }
+
+  async function loadInitialEvolution() {
+    try {
+      const resp = await fetch("/api/evolution");
+      if (resp.ok) {
+        evolutionState = await resp.json();
+        renderEvolutionUI();
+      }
+    } catch (_err) {
+      // Dacă serverul încă pornește, starea va sosi prin WebSocket la conectare
+    }
+  }
+
   function selectAgent(agentId) {
     if (!agents[agentId]) return;
     selectedAgent = agentId;
@@ -1078,6 +1172,7 @@
     document.getElementById("inspectorTitle").textContent = `Inspector: ${wsInfo ? wsInfo.label : agentId}`;
 
     renderInspectorContent(agentId);
+    renderEvolutionUI();
     syncStatusUI();
   }
 
@@ -1312,6 +1407,32 @@
         isPipelineRunning = true;
         executePhysicalHandoff(msg.from, msg.to, msg.summary || "Document", msg.handoff_id);
       }
+
+      if (msg.type === "evolution" && msg.data) {
+        evolutionState = msg.data;
+        renderEvolutionUI();
+
+        const ev = msg.data.last_run_event;
+        if (ev) {
+          addFeedLog(
+            `⭐ Evoluție actualizată (+XP pentru echipă) • Lecție memorată: „${ev.lesson_added || ""}”`,
+            "handoff"
+          );
+          if (Array.isArray(ev.level_ups)) {
+            for (const lu of ev.level_ups) {
+              const prof = CHARACTER_PROFILES[lu.agent];
+              const agObj = agents[lu.agent];
+              if (prof && agObj) {
+                setBubble(lu.agent, `🎉 LEVEL UP! Am urcat la Lv. ${lu.new_level}!`, 4000, "shout");
+                addFeedLog(
+                  `🏆 LEVEL UP! ${prof.name} (${agObj.ws.label}) a avansat la Lv. ${lu.new_level}!`,
+                  "shout"
+                );
+              }
+            }
+          }
+        }
+      }
     };
   }
 
@@ -1348,5 +1469,6 @@
     "chat"
   );
   selectAgent("brainstorm");
+  loadInitialEvolution();
   requestAnimationFrame(renderScene);
 })();

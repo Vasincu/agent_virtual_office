@@ -7,6 +7,11 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from evolution import (
+    build_memory_context,
+    get_evolution_state,
+    record_project_run,
+)
 from tools import (
     detect_project_type,
     executor_router,
@@ -162,6 +167,10 @@ class ConnectionManager:
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
         self.active_connections.append(websocket)
+        try:
+            await websocket.send_json({"type": "evolution", "data": get_evolution_state()})
+        except Exception:
+            pass
         for ag_id, info in self.agent_states.items():
             if info["status"] != "idle" or info["output"]:
                 try:
@@ -451,6 +460,8 @@ async def run_pipeline(
     safe_project = sanitize_project_name(project_name)
     project_type = detect_project_type(user_prompt)
     spec = PROJECT_SPECS[project_type]
+    memory_ctx = build_memory_context(project_type)
+    had_retry = False
 
     try:
         for ag in AGENT_IDS:
@@ -515,15 +526,16 @@ async def run_pipeline(
             "Avem specificația! Planificare, stabilește fișierele și pașii!",
         )
 
-        # 3. PLANIFICARE
+        # 3. PLANIFICARE (ține cont de memoria pe termen lung a echipei)
         req_files_str = ", ".join(spec["required_files"])
         await manager.broadcast({"type": "status", "agent": "planner", "status": "working"})
         await shout("planner", f"Planific arhitectura și fișierele ({req_files_str})! 📐")
-        plan_out, _ = await call_llm(
+        plan_raw, used_demo_plan = await call_llm(
             (
                 f"Ești agentul de Planificare pentru {spec['label']}. "
                 f"Creează un plan clar în pași numerotați și lista exactă de fișiere ce vor fi create în workspace/{safe_project}/ "
-                f"(incluzând obligatoriu: {req_files_str})."
+                f"(incluzând obligatoriu: {req_files_str}).\n\n"
+                f"{memory_ctx}"
             ),
             f"Cerere: {user_prompt}\n\nConcept:\n{ideas_out}",
             provider,
@@ -532,6 +544,7 @@ async def run_pipeline(
             project_type=project_type,
             project_name=safe_project,
         )
+        plan_out = f"{plan_raw}\n\n=== MEMORIE APLICATĂ ===\n{memory_ctx}" if used_demo_plan else plan_raw
         await manager.broadcast({"type": "status", "agent": "planner", "status": "done", "output": plan_out})
         await handoff(
             "planner",
@@ -540,7 +553,7 @@ async def run_pipeline(
             "Gata planul, Coding, scrie fișierele reale în workspace!",
         )
 
-        # 4. CODING (scrie mai multe fișiere reale în workspace/<project_name>/)
+        # 4. CODING (scrie mai multe fișiere reale în workspace/<project_name>/ ținând cont de lecțiile anterioare)
         await manager.broadcast({"type": "status", "agent": "coder", "status": "working"})
         await shout("coder", f"Generez fișierele reale ({req_files_str}) în workspace! ⌨️")
 
@@ -553,6 +566,7 @@ async def run_pipeline(
                 (
                     f"Ești agentul de Coding expert în {spec['label']}.\n"
                     f"{spec['coder_rules']}\n\n"
+                    f"{memory_ctx}\n\n"
                     f"{MULTI_FILE_FORMAT_GUIDE}"
                 ),
                 f"Proiect: {safe_project}\nCerere inițială: {user_prompt}\n\nPlan de implementare:\n{plan_out}",
@@ -616,7 +630,9 @@ async def run_pipeline(
                     f"Verifică dacă fișierele acoperă complet cerința utilizatorului și regulile ({spec['coder_rules']}).\n"
                     f"Dacă există erori de compilare/execuție, funcționalități lipsă sau fișiere lipsă, "
                     f"începe răspunsul EXACT cu '[RETRY]' și listează clar ce trebuie corectat de `coder`.\n"
-                    f"Dacă totul este complet și funcțional, începe răspunsul EXACT cu '[OK]' și rezumă calitatea soluției."
+                    f"Dacă totul este complet și funcțional, începe răspunsul EXACT cu '[OK]' și rezumă calitatea soluției "
+                    f"(incluzând o regulă practică de reținut pentru proiectele viitoare).\n\n"
+                    f"{memory_ctx}"
                 ),
                 (
                     f"Cerere utilizator: {user_prompt}\n\n"
@@ -634,6 +650,7 @@ async def run_pipeline(
             needs_correction = bool(static_issues) or llm_review.lstrip().upper().startswith("[RETRY]")
 
         if needs_correction and provider != "demo":
+            had_retry = True
             full_issue_report = review_out
             if static_issues:
                 full_issue_report = (
@@ -663,6 +680,7 @@ async def run_pipeline(
                     f"Ești agentul de Coding pentru {spec['label']}. "
                     f"Corectează toate problemele semnalate de Reviewer și re-emite fișierele complete și corecte.\n"
                     f"{spec['coder_rules']}\n\n"
+                    f"{memory_ctx}\n\n"
                     f"{MULTI_FILE_FORMAT_GUIDE}"
                 ),
                 (
@@ -756,6 +774,23 @@ async def run_pipeline(
                 project_name=safe_project,
             )
 
+        # Înregistrăm evoluția echipei (XP, niveluri, specializări și lecția extrasă din review)
+        evo_state = record_project_run(
+            project_name=safe_project,
+            kind=project_type,
+            files=final_files,
+            had_retry=had_retry,
+            review_notes=review_out,
+        )
+        await manager.broadcast({"type": "evolution", "data": evo_state})
+
+        last_ev = evo_state.get("last_run_event", {})
+        lesson_saved = last_ev.get("lesson_added", "")
+        evo_summary_line = (
+            f"⭐ Evoluție salvată în workspace/memory.json "
+            f"(Proiecte totale: {evo_state['total_projects']} • Lecție nouă: „{lesson_saved}”)"
+        )
+
         dispatch_results = await messenger_dispatcher.dispatch_all(
             project_name=safe_project,
             project_type=project_type,
@@ -764,7 +799,7 @@ async def run_pipeline(
         )
         dispatch_lines = "\n".join(r.status_line for r in dispatch_results)
         vscode_status = open_in_vscode(safe_project)
-        final_messenger_output = f"{msg_out}\n\n{dispatch_lines}\n💻 {vscode_status}"
+        final_messenger_output = f"{msg_out}\n\n{evo_summary_line}\n{dispatch_lines}\n💻 {vscode_status}"
         await manager.broadcast({"type": "status", "agent": "messenger", "status": "done", "output": final_messenger_output})
         await shout("messenger", f"Proiectul {safe_project} ({project_type.upper()}) este gata! 🎉")
 
@@ -784,6 +819,11 @@ async def run_pipeline(
 @app.get("/")
 async def index():
     return FileResponse(FRONTEND_DIR / "index.html")
+
+
+@app.get("/api/evolution")
+async def api_get_evolution():
+    return get_evolution_state()
 
 
 @app.get("/api/nodes")

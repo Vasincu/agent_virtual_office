@@ -44,6 +44,7 @@
         <div class="inspector-title-group">
           <div class="title-row">
             <h2 id="inspectorTitle">Inspector: Brainstorming</h2>
+            <span id="inspectorLevelBadge" class="level-pill">Lv. 1</span>
             <span id="inspectorStatusBadge" class="status-pill idle">IDLE</span>
           </div>
           <p id="inspectorSub" class="inspector-sub">Alex • La birou</p>
@@ -60,6 +61,21 @@
         <button type="button" class="tab-btn" data-agent="coder"><i class="tab-dot idle"></i>Coding</button>
         <button type="button" class="tab-btn" data-agent="reviewer"><i class="tab-dot idle"></i>Reviewer</button>
         <button type="button" class="tab-btn" data-agent="messenger"><i class="tab-dot idle"></i>Mesaje</button>
+      </div>
+
+      <div id="evolutionCard" class="evolution-card">
+        <div class="evo-top-row">
+          <span id="evoXpText" class="evo-xp-text">⭐ Lv. 1 • 0 / 100 XP</span>
+          <span id="evoStatsText" class="evo-stats-text">Task-uri: 0 • Bug-uri: 0</span>
+        </div>
+        <div class="xp-bar-track">
+          <div id="evoXpFill" class="xp-bar-fill" style="width: 0%"></div>
+        </div>
+        <div id="evoSkillsList" class="evo-skills-list"></div>
+        <details class="evo-lessons-box" open>
+          <summary id="evoLessonsSummary">🧠 Lecții învățate de echipă (0)</summary>
+          <ul id="evoLessonsList" class="evo-lessons-list"></ul>
+        </details>
       </div>
 
       <div class="output-section">
