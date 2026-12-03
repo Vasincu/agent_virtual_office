@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ro">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Isometric Pixel Office — Multi-Agent AI Live</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>🕹️ AI Virtual Office</h1>
+      <span id="wsBadge" class="ws-badge online">LIVE</span>
+    </div>
+    <div class="controls">
+      <select id="providerSelect">
+        <option value="auto">Mod: Auto (Gratuit)</option>
+        <option value="demo">Mod: Demo Animații</option>
+        <option value="gemini">Mod: Gemini API</option>
+        <option value="ollama">Mod: Ollama Local</option>
+      </select>
+      <input type="text" id="projectName" value="proiect_laptop" placeholder="Nume folder" />
+      <input type="text" id="promptInput" placeholder="Ce idee sau proiect vrei să dezvolte echipa AI?" />
+      <button id="startBtn">Pornește Echipa</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="canvas-panel">
+      <div class="canvas-wrap">
+        <canvas id="officeCanvas" width="1280" height="800"></canvas>
+        <div class="canvas-hud">
+          <span class="hud-pill"><i class="dot idle"></i> Liber / Pauză</span>
+          <span class="hud-pill"><i class="dot working"></i> Lucrează</span>
+          <span class="hud-pill"><i class="dot handoff"></i> Predă dosar</span>
+          <span class="hud-pill"><i class="dot angry"></i> Eroare / Retry 💢</span>
+          <button type="button" id="resetCamBtn" class="hud-btn" title="Resetează zoom-ul camerei">🔍 100%</button>
+        </div>
+      </div>
+    </section>
+
+    <aside class="inspector">
+      <div class="inspector-header">
+        <div>
+          <h2 id="inspectorTitle">Inspector: Brainstorming</h2>
+          <p id="inspectorSub" class="inspector-sub">Alex • La birou</p>
+        </div>
+        <button type="button" id="testAngryBtn" class="angry-btn" title="Simulează o eroare / reîncercare pe agentul selectat">
+          💢 Test Retry
+        </button>
+      </div>
+
+      <div class="agent-tabs">
+        <button type="button" class="tab-btn active" data-agent="brainstorm">Brainstorming</button>
+        <button type="button" class="tab-btn" data-agent="ideas">Idei Proiect</button>
+        <button type="button" class="tab-btn" data-agent="planner">Planificare</button>
+        <button type="button" class="tab-btn" data-agent="coder">Coding</button>
+        <button type="button" class="tab-btn" data-agent="reviewer">Reviewer</button>
+        <button type="button" class="tab-btn" data-agent="messenger">Mesaje</button>
+      </div>
+
+      <div class="output-section">
+        <div class="section-label">📄 Output Agent (click pe orice personaj sau birou)</div>
+        <pre id="inspectorOutput">Apasă pe un birou / personaj din cameră sau pornește un proiect sus ca să urmărești echipa în acțiune...</pre>
+      </div>
+
+      <div class="feed-section">
+        <div class="section-label">💬 Conversații &amp; Mișcare în Birou</div>
+        <div id="activityFeed" class="activity-feed"></div>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/office_map.js"></script>
+  <script src="/static/sprites.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

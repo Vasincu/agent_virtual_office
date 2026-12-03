@@ -1,0 +1,14 @@
+backend/venv/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.env
+*.local
+workspace/*
+!workspace/.gitkeep
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
