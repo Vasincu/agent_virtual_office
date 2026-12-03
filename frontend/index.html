@@ -30,10 +30,10 @@
       <div class="canvas-wrap">
         <canvas id="officeCanvas" width="1280" height="800"></canvas>
         <div class="canvas-hud">
-          <span class="hud-pill"><i class="dot idle"></i> Liber / Pauză</span>
-          <span class="hud-pill"><i class="dot working"></i> Lucrează</span>
-          <span class="hud-pill"><i class="dot handoff"></i> Predă dosar</span>
-          <span class="hud-pill"><i class="dot angry"></i> Eroare / Retry 💢</span>
+          <span class="hud-pill"><i class="dot idle"></i> Idle / Pauză</span>
+          <span class="hud-pill"><i class="dot working"></i> Working</span>
+          <span class="hud-pill"><i class="dot done"></i> Done / Predare</span>
+          <span class="hud-pill"><i class="dot angry"></i> Angry / Retry 💢</span>
           <button type="button" id="resetCamBtn" class="hud-btn" title="Resetează zoom-ul camerei">🔍 100%</button>
         </div>
       </div>
@@ -41,31 +41,38 @@
 
     <aside class="inspector">
       <div class="inspector-header">
-        <div>
-          <h2 id="inspectorTitle">Inspector: Brainstorming</h2>
+        <div class="inspector-title-group">
+          <div class="title-row">
+            <h2 id="inspectorTitle">Inspector: Brainstorming</h2>
+            <span id="inspectorStatusBadge" class="status-pill idle">IDLE</span>
+          </div>
           <p id="inspectorSub" class="inspector-sub">Alex • La birou</p>
         </div>
-        <button type="button" id="testAngryBtn" class="angry-btn" title="Simulează o eroare / reîncercare pe agentul selectat">
+        <button type="button" id="testAngryBtn" class="angry-btn" title="Simulează fluxul complet de eroare și reîncercare (angry -> handoff -> working -> done)">
           💢 Test Retry
         </button>
       </div>
 
       <div class="agent-tabs">
-        <button type="button" class="tab-btn active" data-agent="brainstorm">Brainstorming</button>
-        <button type="button" class="tab-btn" data-agent="ideas">Idei Proiect</button>
-        <button type="button" class="tab-btn" data-agent="planner">Planificare</button>
-        <button type="button" class="tab-btn" data-agent="coder">Coding</button>
-        <button type="button" class="tab-btn" data-agent="reviewer">Reviewer</button>
-        <button type="button" class="tab-btn" data-agent="messenger">Mesaje</button>
+        <button type="button" class="tab-btn active" data-agent="brainstorm"><i class="tab-dot idle"></i>Brainstorming</button>
+        <button type="button" class="tab-btn" data-agent="ideas"><i class="tab-dot idle"></i>Idei Proiect</button>
+        <button type="button" class="tab-btn" data-agent="planner"><i class="tab-dot idle"></i>Planificare</button>
+        <button type="button" class="tab-btn" data-agent="coder"><i class="tab-dot idle"></i>Coding</button>
+        <button type="button" class="tab-btn" data-agent="reviewer"><i class="tab-dot idle"></i>Reviewer</button>
+        <button type="button" class="tab-btn" data-agent="messenger"><i class="tab-dot idle"></i>Mesaje</button>
       </div>
 
       <div class="output-section">
-        <div class="section-label">📄 Output Agent (click pe orice personaj sau birou)</div>
+        <div class="section-label">📄 Output Agent (click pe personaj, birou sau tab)</div>
+        <div id="inspectorFiles" class="saved-files-bar hidden"></div>
         <pre id="inspectorOutput">Apasă pe un birou / personaj din cameră sau pornește un proiect sus ca să urmărești echipa în acțiune...</pre>
       </div>
 
       <div class="feed-section">
-        <div class="section-label">💬 Conversații &amp; Mișcare în Birou</div>
+        <div class="feed-header">
+          <span class="section-label">💬 Conversații &amp; Mișcare în Birou</span>
+          <button type="button" id="clearFeedBtn" class="clear-feed-btn" title="Golește jurnalul">Șterge</button>
+        </div>
         <div id="activityFeed" class="activity-feed"></div>
       </div>
     </aside>

@@ -7,9 +7,23 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from tools import open_in_vscode, write_project_file
+from tools import (
+    detect_project_type,
+    executor_router,
+    generate_fallback_files,
+    list_project_files,
+    messenger_dispatcher,
+    open_in_vscode,
+    parse_llm_files,
+    read_project_files_bundle,
+    remove_legacy_draft,
+    run_safe_project_verification,
+    sanitize_project_name,
+    validate_project_files,
+    write_project_file,
+)
 
-app = FastAPI(title="AI Virtual Office - Isometric Pixel Simulation")
+app = FastAPI(title="AI Virtual Office - Isometric Multi-Agent Builder")
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 FRONTEND_DIR.mkdir(parents=True, exist_ok=True)
@@ -20,16 +34,127 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b")
 
-# Limităm concurența pe laptop pentru a păstra sistemul responsiv
+# Limităm concurența pe laptop pentru a păstra sistemul fluid și responsiv
 LLM_SEMAPHORE = asyncio.Semaphore(2)
 
 AGENT_IDS = ["brainstorm", "ideas", "planner", "coder", "reviewer", "messenger"]
+
+PROJECT_SPECS: dict[str, dict] = {
+    "c": {
+        "label": "Limbajul C (Algoritmi / Matrici / Pointeri)",
+        "required_files": ["main.c", "README.md"],
+        "primary_file": "main.c",
+        "tech_focus": (
+            "Propune 3 variante clare în limbajul C (C99/C11): structuri de date, parcurgere de matrici/pointeri, "
+            "alocare sigură a memoriei și complexitate timp/spațiu."
+        ),
+        "ux_focus": (
+            "Propune modul de citire/afișare în consolă, validarea datelor de intrare, un mod `--demo` rapid "
+            "și cazuri limită de testat."
+        ),
+        "coder_rules": (
+            "Generează obligatoriu fișierele `main.c` (cod C complet, compilabil cu `gcc -Wall -Wextra`, fără erori) "
+            "și `README.md` (instrucțiuni clare de compilare cu gcc și minimum 2 cazuri de test Input/Output)."
+        ),
+        "run_hint": "Compilează cu `gcc -Wall -Wextra main.c -o main.exe` și rulează `./main.exe`.",
+    },
+    "python": {
+        "label": "Aplicație Python",
+        "required_files": ["main.py", "README.md"],
+        "primary_file": "main.py",
+        "tech_focus": (
+            "Propune 3 idei de arhitectură Python 3 curată (dataclass/module standard, tipizare, separarea logicii de I/O)."
+        ),
+        "ux_focus": (
+            "Propune 3 funcționalități practice pentru utilizator: interfață CLI/meniu clar, validări și exemple de utilizare."
+        ),
+        "coder_rules": (
+            "Generează obligatoriu `main.py` (cod Python 3 complet, rulabil direct, fără erori de sintaxă) "
+            "și `README.md` (cerințe și comenzi exacte de rulare)."
+        ),
+        "run_hint": "Rulează cu `python main.py` din folderul proiectului.",
+    },
+    "web": {
+        "label": "Aplicație Web (HTML + CSS + JS)",
+        "required_files": ["index.html", "style.css", "app.js"],
+        "primary_file": "index.html",
+        "tech_focus": (
+            "Propune 3 idei tehnice pentru o aplicație web modernă în HTML5, CSS3 (Grid/Flexbox) și Vanilla JavaScript modular."
+        ),
+        "ux_focus": (
+            "Propune 3 funcționalități de interfață, feedback vizual instant, design responsive întunecat și persistență în `localStorage`."
+        ),
+        "coder_rules": (
+            "Generează obligatoriu fișierele `index.html`, `style.css` și `app.js` (legate corect între ele, complet funcționale în browser), "
+            "plus opțional `README.md`."
+        ),
+        "run_hint": "Deschide `index.html` direct în browser (sau cu Live Server din VS Code).",
+    },
+    "exe": {
+        "label": "Aplicație Desktop Windows (.exe)",
+        "required_files": ["app.py", "build_exe.bat", "README.md"],
+        "primary_file": "app.py",
+        "tech_focus": (
+            "Propune arhitectura unei aplicații desktop Windows standalone (ex. Python Tkinter în `app.py` sau C în `main.c`) "
+            "ușor de împachetat într-un singur `.exe` fără dependențe externe problematice."
+        ),
+        "ux_focus": (
+            "Propune interfața aplicației, validările și un flux simplu de construire automată printr-un script `build_exe.bat`."
+        ),
+        "coder_rules": (
+            "Generează obligatoriu codul sursă complet (`app.py` sau `main.c`), scriptul `build_exe.bat` "
+            "(ex. cu `python -m PyInstaller --noconfirm --onefile ...` sau `gcc main.c -o app.exe`) și `README.md`."
+        ),
+        "run_hint": "Rulează `build_exe.bat` pentru a construi executabilul `.exe` (sau `python app.py` pentru test direct).",
+    },
+    "game": {
+        "label": "Joc 2D Complet și Jucabil",
+        "required_files": ["index.html", "style.css", "game.js", "README.md"],
+        "primary_file": "index.html",
+        "tech_focus": (
+            "Propune arhitectura unui joc 2D complet în HTML5 Canvas (`index.html` + `game.js`): game loop la 60 FPS "
+            "cu `requestAnimationFrame`, coliziuni, dificultate progresivă și stare de joc."
+        ),
+        "ux_focus": (
+            "Propune mecanicile distractive de gameplay: controale fluide (WASD/Săgeți/Mouse), scor live + record, "
+            "ecran de Game Over și buton/tastă de Restart instant."
+        ),
+        "coder_rules": (
+            "Generează obligatoriu un joc 2D 100% jucabil și complet (`index.html`, `style.css`, `game.js`, `README.md`) "
+            "cu loop de joc (`requestAnimationFrame`), controale din tastatură/mouse, scor vizibil, coliziuni și funcție de Restart."
+        ),
+        "run_hint": "Deschide `index.html` în browser și folosește tastele WASD / Săgeți (R pentru Restart).",
+    },
+    "general": {
+        "label": "Proiect Software General",
+        "required_files": ["main.py", "README.md"],
+        "primary_file": "main.py",
+        "tech_focus": (
+            "Propune 3 variante concrete de arhitectură modulară, ușor de rulat local pe laptop fără configurări greoaie."
+        ),
+        "ux_focus": (
+            "Propune 3 funcționalități esențiale, clare și practice pentru utilizatorul final."
+        ),
+        "coder_rules": (
+            "Generează fișierele complete ale soluției (cel puțin `main.py` funcțional și `README.md` cu instrucțiuni clare de utilizare)."
+        ),
+        "run_hint": "Consultă `README.md` și rulează `python main.py` din folderul proiectului.",
+    },
+}
+
+MULTI_FILE_FORMAT_GUIDE = (
+    "IMPORTANT — Format obligatoriu de răspuns multi-fișier:\n"
+    "Scrie FIECARE fișier complet folosind exact delimitatorii de mai jos (fără cod trunchiat și fără `TODO`):\n\n"
+    "=== FILE: nume_fisier.ext ===\n"
+    "<conținutul complet al fișierului>\n"
+    "=== END FILE ===\n"
+)
 
 
 class ConnectionManager:
     def __init__(self):
         self.active_connections: list[WebSocket] = []
-        self.handoff_Waiters: dict[str, asyncio.Event] = {}
+        self.handoff_waiters: dict[str, asyncio.Event] = {}
         self.agent_states: dict[str, dict] = {
             ag: {"status": "idle", "output": ""} for ag in AGENT_IDS
         }
@@ -37,7 +162,6 @@ class ConnectionManager:
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
         self.active_connections.append(websocket)
-        # Trimitem starea curentă clientului nou conectat
         for ag_id, info in self.agent_states.items():
             if info["status"] != "idle" or info["output"]:
                 try:
@@ -70,11 +194,11 @@ class ConnectionManager:
 
     def create_handoff_waiter(self, handoff_id: str) -> asyncio.Event:
         ev = asyncio.Event()
-        self.handoff_Waiters[handoff_id] = ev
+        self.handoff_waiters[handoff_id] = ev
         return ev
 
     def resolve_handoff(self, handoff_id: str):
-        ev = self.handoff_Waiters.pop(handoff_id, None)
+        ev = self.handoff_waiters.pop(handoff_id, None)
         if ev and not ev.is_set():
             ev.set()
 
@@ -86,6 +210,7 @@ class StartRequest(BaseModel):
     prompt: str
     project_name: str = "proiect_nou"
     provider: str = "auto"  # auto | gemini | ollama | demo
+    target_node: str | None = None  # laptop-local | desktop-pc | raspberry-pi
 
 
 async def _call_gemini(system_prompt: str, user_prompt: str) -> str:
@@ -94,7 +219,7 @@ async def _call_gemini(system_prompt: str, user_prompt: str) -> str:
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"parts": [{"text": user_prompt}]}],
     }
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(timeout=75.0) as client:
         resp = await client.post(url, json=payload)
         resp.raise_for_status()
         data = resp.json()
@@ -105,7 +230,7 @@ async def _call_gemini(system_prompt: str, user_prompt: str) -> str:
 
 async def _call_ollama(system_prompt: str, user_prompt: str) -> str:
     full_prompt = f"System: {system_prompt}\n\nUser: {user_prompt}\n\nAssistant:"
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    async with httpx.AsyncClient(timeout=150.0) as client:
         resp = await client.post(
             OLLAMA_URL,
             json={"model": OLLAMA_MODEL, "prompt": full_prompt, "stream": False},
@@ -114,86 +239,62 @@ async def _call_ollama(system_prompt: str, user_prompt: str) -> str:
         return resp.json().get("response", "").strip()
 
 
-def _demo_response(role: str, user_prompt: str, project_name: str = "proiect_laptop") -> str:
+def _demo_stage_text(
+    stage: str,
+    project_type: str,
+    user_prompt: str,
+    project_name: str,
+    extra_files: list[str] | None = None,
+) -> str:
+    spec = PROJECT_SPECS[project_type]
     raw_first = user_prompt.strip().splitlines()[0] if user_prompt.strip() else ""
     if raw_first.lower().startswith("cerere:"):
         raw_first = raw_first.split(":", 1)[1].strip()
-    topic = raw_first[:110] or "Aplicație inteligentă"
-    if role == "brainstorm_tech":
+    topic = raw_first[:110] or "Proiect AI"
+    req_list = ", ".join(spec["required_files"])
+
+    if stage == "brainstorm_tech":
         return (
-            f"1. Stack Modular FastAPI + Frontend Reactiv pentru «{topic}»\n"
-            f"2. Stocare locală SQLite + cache în memorie pentru latență sub 10ms\n"
-            f"3. Arhitectură bazată pe evenimente WebSocket în timp real"
+            f"[Tip detectat: {spec['label']}]\n"
+            f"1. Arhitectură dedicată pentru «{topic}» bazată pe {req_list}\n"
+            f"2. Separare curată între logica de bază, validarea datelor și afișare\n"
+            f"3. Execuție rapidă locală, fără dependențe externe inutile"
         )
-    if role == "brainstorm_ux":
+    if stage == "brainstorm_ux":
         return (
-            f"1. Dashboard vizual clar cu feedback instant pentru «{topic}»\n"
-            f"2. Comenzi rapide din tastatură și mod întunecat confortabil\n"
-            f"3. Export rapid al rezultatelor și istoric de rulări"
+            f"1. Interacțiune intuitivă și feedback clar pentru «{topic}»\n"
+            f"2. Tratarea cazurilor limită și mod demonstrativ gata de test\n"
+            f"3. Documentație scurtă cu pașii exacți de compilare / rulare"
         )
-    if role == "ideas":
+    if stage == "ideas":
         return (
-            f"CONCEPT SELECTAT: {project_name}\n"
-            f"Obiectiv: Realizarea unei soluții complete pentru «{topic}».\n"
-            f"Avantaj cheie: Ușor de rulat local pe laptop, interfață intuitivă și arhitectură curată în 3 module."
+            f"CONCEPT ALES: {project_name} [{project_type.upper()}]\n"
+            f"Categorie: {spec['label']}\n"
+            f"Obiectiv: Implementare completă și funcțională pentru «{topic}».\n"
+            f"Livrabile principale: {req_list}."
         )
-    if role == "planner":
+    if stage == "planner":
+        steps_files = "\n".join(f"  - {fn}" for fn in spec["required_files"])
         return (
-            f"PLAN DE IMPLEMENTARE ({project_name}):\n"
-            f"1. Definire modele de date și configurare proiect\n"
-            f"2. Implementare logică principală și validări de input\n"
-            f"3. Creare interfață și conectare flux de date\n\n"
-            f"Fișiere planificate:\n"
-            f"- main_draft.txt (prototip funcțional complet)\n"
-            f"- config.json (opțional pentru setări)"
+            f"PLAN DE LUCRU ({spec['label']}):\n"
+            f"1. Inițializare structură proiect în `workspace/{project_name}/`\n"
+            f"2. Implementare completă a logicii principale și a controalelor/validărilor\n"
+            f"3. Scriere documentație și instrucțiuni de rulare\n\n"
+            f"Fișiere planificate:\n{steps_files}"
         )
-    if role == "coder_v1":
+    if stage == "reviewer_ok":
+        files_str = ", ".join(extra_files or spec["required_files"])
         return (
-            f"# {project_name} - Versiunea 1 (Draft inițial)\n"
-            f"# Generat pentru: {topic}\n\n"
-            f"def run_app(user_input: str):\n"
-            f"    # TODO: lipsește validarea pentru string gol\n"
-            f"    result = user_input.strip().upper()\n"
-            f"    return {{'status': 'ok', 'topic': '{topic}', 'processed': result}}\n\n"
-            f"if __name__ == '__main__':\n"
-            f"    print(run_app('test'))\n"
+            f"[OK] Review Final Aprobat ({spec['label']}) ✅\n"
+            f"- Fișiere prezente și verificate în workspace/{project_name}/: {files_str}\n"
+            f"- Structura codului și cazurile de utilizare respectă planul stabilit.\n"
+            f"- Pregătit pentru rulare și deschidere în VS Code."
         )
-    if role == "coder_v2":
-        return (
-            f"# {project_name} - Versiunea 2 (Verificat & Reparat)\n"
-            f"# Generat pentru: {topic}\n\n"
-            f"from datetime import datetime\n\n"
-            f"def run_app(user_input: str) -> dict:\n"
-            f"    if not user_input or not user_input.strip():\n"
-            f"        raise ValueError('Input-ul nu poate fi gol!')\n"
-            f"    cleaned = user_input.strip()\n"
-            f"    return {{\n"
-            f"        'status': 'ok',\n"
-            f"        'project': '{project_name}',\n"
-            f"        'processed': cleaned,\n"
-            f"        'timestamp': datetime.now().isoformat(),\n"
-            f"    }}\n\n"
-            f"if __name__ == '__main__':\n"
-            f"    print(run_app('Salut din {project_name}!'))\n"
-        )
-    if role == "reviewer_issue":
-        return (
-            "[RETRY] Am verificat codul v1 și am găsit o problemă:\n"
-            "- Funcția `run_app` nu validează input-ul gol (`None` sau spații).\n"
-            "- Lipsește marcajul temporal în răspuns.\n"
-            "Acțiune: Returnat la Coding pentru remediere rapidă."
-        )
-    if role == "reviewer_ok":
-        return (
-            "[OK] Review Final Aprobat ✅\n"
-            "- Validarea pentru input gol funcționează corect.\n"
-            "- Structura dicționarului returnat este curată și tipizată.\n"
-            "- Codul este salvat în workspace și pregătit de deschidere în VS Code."
-        )
+    files_bullets = "\n".join(f"  • workspace/{project_name}/{fn}" for fn in (extra_files or spec["required_files"]))
     return (
-        f"✅ Salut! Echipa AI a finalizat proiectul «{project_name}»!\n"
-        f"📌 Cerință: {topic}\n"
-        f"🛠️ Status: Planificat, implementat, verificat la code-review și salvat în workspace/{project_name}."
+        f"✅ Proiectul «{project_name}» ({spec['label']}) este gata!\n\n"
+        f"📂 Fișiere create:\n{files_bullets}\n\n"
+        f"▶️ Mod de rulare:\n  {spec['run_hint']}"
     )
 
 
@@ -204,13 +305,13 @@ async def shout(agent: str, text: str, target: str | None = None):
     await manager.broadcast(payload)
 
 
-async def trigger_angry_retry(agent: str, reason_shout: str, detail_output: str | None = None):
-    msg = {"type": "status", "agent": agent, "status": "angry"}
-    if detail_output:
+async def trigger_angry_state(agent: str, reason_shout: str, detail_output: str | None = None):
+    msg: dict = {"type": "status", "agent": agent, "status": "angry"}
+    if detail_output is not None:
         msg["output"] = detail_output
     await manager.broadcast(msg)
     await shout(agent, reason_shout)
-    await asyncio.sleep(2.6)
+    await asyncio.sleep(2.3)
 
 
 async def call_llm(
@@ -218,14 +319,15 @@ async def call_llm(
     user_prompt: str,
     provider: str = "auto",
     agent_id: str | None = None,
-    demo_role: str = "generic",
+    demo_stage: str = "generic",
+    project_type: str = "general",
     project_name: str = "proiect_laptop",
 ) -> tuple[str, bool]:
-    """Returnează (răspuns, este_mod_demo)."""
+    """Returnează `(răspuns_text, a_folosit_fallback_demo)`."""
     async with LLM_SEMAPHORE:
         if provider == "demo":
-            await asyncio.sleep(1.8)
-            return _demo_response(demo_role, user_prompt, project_name), True
+            await asyncio.sleep(1.4)
+            return _demo_stage_text(demo_stage, project_type, user_prompt, project_name), True
 
         if provider in ("auto", "gemini") and GEMINI_API_KEY:
             for attempt in range(2):
@@ -233,18 +335,18 @@ async def call_llm(
                     return await _call_gemini(system_prompt, user_prompt), False
                 except Exception as exc:
                     if attempt == 0 and agent_id:
-                        await trigger_angry_retry(
+                        await trigger_angry_state(
                             agent_id,
-                            "Nu răspunde Gemini din prima! 💢 Mai încerc o dată!",
+                            "Gemini nu a răspuns din prima! 💢 Mai încerc o dată!",
                             f"[Avertisment Gemini tentativa 1]: {exc}",
                         )
                         await manager.broadcast({"type": "status", "agent": agent_id, "status": "working"})
                         continue
                     if provider == "gemini":
                         if agent_id:
-                            await trigger_angry_retry(
+                            await trigger_angry_state(
                                 agent_id,
-                                "Eroare la Gemini API! Verifică cheia API! 💢",
+                                "Eroare la Gemini API! Verifică cheia! 💢",
                                 f"[Eroare Gemini]: {exc}",
                             )
                         raise
@@ -255,25 +357,25 @@ async def call_llm(
                     return await _call_ollama(system_prompt, user_prompt), False
                 except Exception as exc:
                     if provider == "ollama" and attempt == 0 and agent_id:
-                        await trigger_angry_retry(
+                        await trigger_angry_state(
                             agent_id,
-                            "Ollama nu răspunde! 💢 Mai încerc conexiunea!",
+                            "Ollama întârzie răspunsul! 💢 Reîncerc conexiunea!",
                             f"[Avertisment Ollama tentativa 1]: {exc}",
                         )
                         await manager.broadcast({"type": "status", "agent": agent_id, "status": "working"})
                         continue
                     if provider == "ollama":
                         if agent_id:
-                            await trigger_angry_retry(
+                            await trigger_angry_state(
                                 agent_id,
-                                "Nu merge Ollama local! 💢 Pornește serverul Ollama!",
+                                "Nu răspunde Ollama local! 💢 Pornește serverul Ollama!",
                                 f"[Eroare Ollama]: {exc}",
                             )
                         raise
                     break
 
-        await asyncio.sleep(1.7)
-        return _demo_response(demo_role, user_prompt, project_name), True
+        await asyncio.sleep(1.4)
+        return _demo_stage_text(demo_stage, project_type, user_prompt, project_name), True
 
 
 async def handoff(from_agent: str, to_agent: str, summary: str, shout_text: str | None = None):
@@ -293,205 +395,379 @@ async def handoff(from_agent: str, to_agent: str, summary: str, shout_text: str 
 
     if manager.active_connections:
         try:
-            # Așteptăm ca personajul să meargă fizic până la biroul colegului și să predea mapa
             await asyncio.wait_for(waiter.wait(), timeout=6.0)
         except asyncio.TimeoutError:
-            manager.handoff_Waiters.pop(handoff_id, None)
+            manager.handoff_waiters.pop(handoff_id, None)
     else:
-        await asyncio.sleep(1.8)
+        await asyncio.sleep(1.5)
 
 
-async def run_pipeline(user_prompt: str, project_name: str, provider: str):
+def _save_coder_files(
+    safe_project: str,
+    project_type: str,
+    user_prompt: str,
+    llm_raw_code: str,
+    use_demo_files: bool,
+    fill_missing_fallbacks: bool = False,
+) -> list[str]:
+    """Scrie fișierele reale ale proiectului în `workspace/<project_name>/` folosind `write_project_file`."""
+    remove_legacy_draft(safe_project)
+    spec = PROJECT_SPECS[project_type]
+
+    if use_demo_files:
+        files_map = generate_fallback_files(project_type, user_prompt, safe_project)
+        saved_messages = [write_project_file(safe_project, rel, body) for rel, body in files_map.items()]
+        return saved_messages
+
+    files_map = parse_llm_files(llm_raw_code, default_primary_file=spec["primary_file"])
+    saved_messages: list[str] = []
+    for rel_path, content in files_map.items():
+        saved_messages.append(write_project_file(safe_project, rel_path, content))
+
+    if fill_missing_fallbacks and validate_project_files(safe_project, project_type):
+        fallback_map = generate_fallback_files(project_type, user_prompt, safe_project)
+        existing_lower = {f.lower() for f in list_project_files(safe_project)}
+        has_c_src = any(f.endswith(".c") for f in existing_lower)
+        has_py_src = any(f.endswith(".py") for f in existing_lower)
+        for req_file, fb_content in fallback_map.items():
+            rl = req_file.lower()
+            if rl in existing_lower:
+                continue
+            if project_type == "exe" and rl == "app.py" and has_c_src:
+                continue
+            if project_type == "game" and rl in ("index.html", "style.css", "game.js") and has_py_src:
+                continue
+            saved_messages.append(write_project_file(safe_project, req_file, fb_content))
+
+    return saved_messages
+
+
+async def run_pipeline(
+    user_prompt: str,
+    project_name: str,
+    provider: str,
+    target_node: str | None = None,
+):
+    safe_project = sanitize_project_name(project_name)
+    project_type = detect_project_type(user_prompt)
+    spec = PROJECT_SPECS[project_type]
+
     try:
         for ag in AGENT_IDS:
             await manager.broadcast({"type": "status", "agent": ag, "status": "idle"})
 
-        # 1. BRAINSTORMING (2 ramuri în paralel)
+        # 1. BRAINSTORMING (2 ramuri în paralel adaptate tipului detectat)
         await manager.broadcast({"type": "status", "agent": "brainstorm", "status": "working"})
-        await shout("brainstorm", "Caut cele mai bune idei tehnice și de UX! 💡")
-        (b_tech, _), (b_ux, is_demo) = await asyncio.gather(
+        await shout("brainstorm", f"Tip detectat: {project_type.upper()}! Scot idei tehnice și de UX! 💡")
+        (b_tech, _), (b_ux, _) = await asyncio.gather(
             call_llm(
-                "Ești un agent de brainstorming tehnic. Dă 3 idei concrete de arhitectură/stack în română.",
+                f"Ești agentul de brainstorming tehnic pentru un proiect de tip {spec['label']}. {spec['tech_focus']} Răspunde concis în română.",
                 user_prompt,
                 provider,
                 agent_id="brainstorm",
-                demo_role="brainstorm_tech",
-                project_name=project_name,
+                demo_stage="brainstorm_tech",
+                project_type=project_type,
+                project_name=safe_project,
             ),
             call_llm(
-                "Ești un agent de brainstorming produs & UX. Dă 3 funcționalități utile pentru utilizator în română.",
+                f"Ești agentul de brainstorming UX & funcționalități pentru {spec['label']}. {spec['ux_focus']} Răspunde concis în română.",
                 user_prompt,
                 provider,
                 agent_id=None,
-                demo_role="brainstorm_ux",
-                project_name=project_name,
+                demo_stage="brainstorm_ux",
+                project_type=project_type,
+                project_name=safe_project,
             ),
         )
-        brainstorm_out = f"=== TEHNIC ===\n{b_tech}\n\n=== FUNCȚIONALITĂȚI / UX ===\n{b_ux}"
+        brainstorm_out = (
+            f"=== TIP DETECTAT: {project_type.upper()} ({spec['label']}) ===\n\n"
+            f"=== TEHNIC ===\n{b_tech}\n\n"
+            f"=== FUNCȚIONALITĂȚI & CAZURI DE TEST ===\n{b_ux}"
+        )
         await manager.broadcast({"type": "status", "agent": "brainstorm", "status": "done", "output": brainstorm_out})
         await handoff(
             "brainstorm",
             "ideas",
-            "Dosar idei brute",
-            "Am scos ideile! Idei Proiect, alege direcția câștigătoare!",
+            f"Idei ({project_type.upper()})",
+            "Am scos ideile! Idei Proiect, definește conceptul optim!",
         )
 
         # 2. IDEI DE PROIECT
         await manager.broadcast({"type": "status", "agent": "ideas", "status": "working"})
-        await shout("ideas", "Filtrez propunerile și conturez conceptul! 🎯")
+        await shout("ideas", f"Structurez conceptul pentru proiectul {project_type.upper()}! 🎯")
         ideas_out, _ = await call_llm(
-            "Ești un agent care alege și structurează cea mai bună idee de proiect pe baza cererii și a brainstorming-ului.",
-            f"Cerere: {user_prompt}\n\nBrainstorming:\n{brainstorm_out}",
+            (
+                f"Ești agentul Idei Proiect specializat pe {spec['label']}. "
+                f"Alege și sintetizează conceptul optim și specificațiile cheie în română."
+            ),
+            f"Cerere utilizator: {user_prompt}\n\nBrainstorming:\n{brainstorm_out}",
             provider,
             agent_id="ideas",
-            demo_role="ideas",
-            project_name=project_name,
+            demo_stage="ideas",
+            project_type=project_type,
+            project_name=safe_project,
         )
         await manager.broadcast({"type": "status", "agent": "ideas", "status": "done", "output": ideas_out})
         await handoff(
             "ideas",
             "planner",
-            "Concept aprobat",
-            "Avem conceptul! Planificare, împarte-l în pași clari!",
+            "Concept structurat",
+            "Avem specificația! Planificare, stabilește fișierele și pașii!",
         )
 
         # 3. PLANIFICARE
+        req_files_str = ", ".join(spec["required_files"])
         await manager.broadcast({"type": "status", "agent": "planner", "status": "working"})
-        await shout("planner", "Construiesc harta arhitecturii și pașii! 📐")
+        await shout("planner", f"Planific arhitectura și fișierele ({req_files_str})! 📐")
         plan_out, _ = await call_llm(
-            "Ești un agent de planificare. Creează un plan scurt în pași numerotați și lista fișierelor de creat.",
-            ideas_out,
+            (
+                f"Ești agentul de Planificare pentru {spec['label']}. "
+                f"Creează un plan clar în pași numerotați și lista exactă de fișiere ce vor fi create în workspace/{safe_project}/ "
+                f"(incluzând obligatoriu: {req_files_str})."
+            ),
+            f"Cerere: {user_prompt}\n\nConcept:\n{ideas_out}",
             provider,
             agent_id="planner",
-            demo_role="planner",
-            project_name=project_name,
+            demo_stage="planner",
+            project_type=project_type,
+            project_name=safe_project,
         )
         await manager.broadcast({"type": "status", "agent": "planner", "status": "done", "output": plan_out})
         await handoff(
             "planner",
             "coder",
-            "Plan de lucru",
-            "Gata planul, Coding, e rândul tău!",
+            "Plan multi-fișier",
+            "Gata planul, Coding, scrie fișierele reale în workspace!",
         )
 
-        # 4. CODING (scrie fișierul în workspace/)
+        # 4. CODING (scrie mai multe fișiere reale în workspace/<project_name>/)
         await manager.broadcast({"type": "status", "agent": "coder", "status": "working"})
-        await shout("coder", "Scriu codul sursă în workspace! ⌨️")
-        code_out, used_demo = await call_llm(
-            "Ești un agent de coding. Scrie codul inițial curat și comentat pentru proiect pe baza planului.",
-            f"Proiect: {project_name}\nPlan:\n{plan_out}",
-            provider,
-            agent_id="coder",
-            demo_role="coder_v1",
-            project_name=project_name,
+        await shout("coder", f"Generez fișierele reale ({req_files_str}) în workspace! ⌨️")
+
+        if provider == "demo":
+            await asyncio.sleep(1.6)
+            code_raw = ""
+            used_demo_coder = True
+        else:
+            code_raw, used_demo_coder = await call_llm(
+                (
+                    f"Ești agentul de Coding expert în {spec['label']}.\n"
+                    f"{spec['coder_rules']}\n\n"
+                    f"{MULTI_FILE_FORMAT_GUIDE}"
+                ),
+                f"Proiect: {safe_project}\nCerere inițială: {user_prompt}\n\nPlan de implementare:\n{plan_out}",
+                provider,
+                agent_id="coder",
+                demo_stage="coder",
+                project_type=project_type,
+                project_name=safe_project,
+            )
+
+        saved_logs = _save_coder_files(
+            safe_project=safe_project,
+            project_type=project_type,
+            user_prompt=user_prompt,
+            llm_raw_code=code_raw,
+            use_demo_files=used_demo_coder,
+            fill_missing_fallbacks=False,
         )
-        saved_info = write_project_file(project_name, "main_draft.txt", code_out)
-        await manager.broadcast({
-            "type": "status",
-            "agent": "coder",
-            "status": "done",
-            "output": f"{saved_info}\n\n{code_out}",
-        })
+        exec_check = await run_safe_project_verification(
+            safe_project, project_type, target_node=target_node
+        )
+        bundle_preview = read_project_files_bundle(safe_project, max_chars_per_file=16000)
+        all_saved_files = list_project_files(safe_project)
+        coder_report = (
+            f"Tip proiect: {project_type.upper()} ({spec['label']})\n"
+            f"Folder: workspace/{safe_project}/\n"
+            + "\n".join(f"• workspace/{safe_project}/{fn}" for fn in all_saved_files)
+            + f"\n\n{exec_check.format_report()}\n\n{bundle_preview}"
+        )
+        await manager.broadcast({"type": "status", "agent": "coder", "status": "done", "output": coder_report})
         await handoff(
             "coder",
             "reviewer",
-            "Cod sursă v1",
-            "Am scris codul! Reviewer, verifică dacă totul e ok!",
+            f"Fișiere {project_type.upper()}",
+            "Am scris fișierele în workspace! Reviewer, verifică proiectul!",
         )
 
-        # 5. REVIEWER (poate cere o refacere dacă găsește probleme -> declanșează starea angry/retry)
+        # 5. REVIEWER (verifică fișierele reale + rezultatul compilării/py_compile; în afară de `demo`, la erori emite `angry` + handoff la `coder`)
         await manager.broadcast({"type": "status", "agent": "reviewer", "status": "working"})
-        await shout("reviewer", "Analizez codul și caut edge-case-uri... 🔍")
-        review_out, _ = await call_llm(
-            (
-                "Ești un agent exigent de code review. Dacă găsești o lipsă importantă sau un bug clar, "
-                "începe răspunsul exact cu '[RETRY]' și explică pe scurt ce trebuie reparat. "
-                "Altfel începe cu '[OK]' și notează observațiile și pașii următori."
-            ),
-            code_out,
-            provider,
-            agent_id="reviewer",
-            demo_role="reviewer_issue",
-            project_name=project_name,
-        )
+        await shout("reviewer", "Verific fișierele generate, compilarea/sintaxa și cerințele... 🔍")
 
-        needs_retry = used_demo or review_out.lstrip().upper().startswith("[RETRY]")
-        if needs_retry:
-            await manager.broadcast({"type": "status", "agent": "reviewer", "status": "done", "output": review_out})
+        static_issues = validate_project_files(safe_project, project_type)
+        if exec_check.has_error:
+            static_issues.append(f"{exec_check.summary}\n{exec_check.details}")
+        created_now = list_project_files(safe_project)
+
+        if provider == "demo" or used_demo_coder:
+            await asyncio.sleep(1.3)
+            base_review = _demo_stage_text("reviewer_ok", project_type, user_prompt, safe_project, extra_files=created_now)
+            review_out = f"{base_review}\n\n{exec_check.format_report()}"
+            needs_correction = False
+        else:
+            issues_note = (
+                "Probleme detectate automat la verificarea fișierelor / compilării:\n- " + "\n- ".join(static_issues)
+                if static_issues
+                else "Toate fișierele obligatorii există și au trecut validarea locală de sintaxă/compilare."
+            )
+            llm_review, _ = await call_llm(
+                (
+                    f"Ești agentul exigent de Code Review pentru un proiect de tip {spec['label']}.\n"
+                    f"Verifică dacă fișierele acoperă complet cerința utilizatorului și regulile ({spec['coder_rules']}).\n"
+                    f"Dacă există erori de compilare/execuție, funcționalități lipsă sau fișiere lipsă, "
+                    f"începe răspunsul EXACT cu '[RETRY]' și listează clar ce trebuie corectat de `coder`.\n"
+                    f"Dacă totul este complet și funcțional, începe răspunsul EXACT cu '[OK]' și rezumă calitatea soluției."
+                ),
+                (
+                    f"Cerere utilizator: {user_prompt}\n\n"
+                    f"{issues_note}\n\n"
+                    f"{exec_check.format_report()}\n\n"
+                    f"Fișierele curente din workspace/{safe_project}/:\n{bundle_preview}"
+                ),
+                provider,
+                agent_id="reviewer",
+                demo_stage="reviewer_ok",
+                project_type=project_type,
+                project_name=safe_project,
+            )
+            review_out = f"{llm_review}\n\n{exec_check.format_report()}"
+            needs_correction = bool(static_issues) or llm_review.lstrip().upper().startswith("[RETRY]")
+
+        if needs_correction and provider != "demo":
+            full_issue_report = review_out
+            if static_issues:
+                full_issue_report = (
+                    "=== LIPSURI / ERORI DETECTATE ===\n- "
+                    + "\n- ".join(static_issues)
+                    + f"\n\n=== ANALIZĂ REVIEWER ===\n{review_out}"
+                )
+
+            # Reviewer emite status `angry` pe WebSocket și trimite înapoi la `coder`!
+            await trigger_angry_state(
+                "reviewer",
+                "Am găsit erori la verificare/compilare! 💢 Coding, refă ce nu merge!",
+                full_issue_report,
+            )
             await handoff(
                 "reviewer",
                 "coder",
-                "Raport bug-uri",
-                "Stai! Am găsit o problemă în cod, Coding, trebuie refăcut!",
+                "Observații bug / compilare",
+                "Coding, corectează erorile de compilare/sintaxă și actualizează fișierele!",
             )
 
-            # Coding se enervează scurt (angry / retry), apoi repară codul
-            await trigger_angry_retry(
-                "coder",
-                "Uf, nu merge validarea! 💢 Mai încerc o dată!",
-                f"=== FEEDBACK DE LA REVIEWER ===\n{review_out}\n\n=== COD ANTERIOR ===\n{code_out}",
-            )
-
+            # Runda de corectare la `coder`
             await manager.broadcast({"type": "status", "agent": "coder", "status": "working"})
-            await shout("coder", "Repar bug-ul semnalat de Reviewer acum! 🔧")
-            code_out, _ = await call_llm(
-                "Ești un agent de coding. Corectează codul conform observațiilor primite de la Reviewer.",
-                f"Cod inițial:\n{code_out}\n\nObservații Reviewer:\n{review_out}",
+            await shout("coder", "Repar problemele semnalate și re-verific compilarea! 🔧")
+            fixed_raw, used_demo_fix = await call_llm(
+                (
+                    f"Ești agentul de Coding pentru {spec['label']}. "
+                    f"Corectează toate problemele semnalate de Reviewer și re-emite fișierele complete și corecte.\n"
+                    f"{spec['coder_rules']}\n\n"
+                    f"{MULTI_FILE_FORMAT_GUIDE}"
+                ),
+                (
+                    f"Cerere inițială: {user_prompt}\n\n"
+                    f"Feedback Reviewer & Erori de rezolvat:\n{full_issue_report}\n\n"
+                    f"Fișiere existente:\n{bundle_preview}"
+                ),
                 provider,
                 agent_id="coder",
-                demo_role="coder_v2",
-                project_name=project_name,
+                demo_stage="coder",
+                project_type=project_type,
+                project_name=safe_project,
             )
-            saved_info = write_project_file(project_name, "main_draft.txt", code_out)
-            await manager.broadcast({
-                "type": "status",
-                "agent": "coder",
-                "status": "done",
-                "output": f"{saved_info} (revizia 2)\n\n{code_out}",
-            })
+
+            updated_logs = _save_coder_files(
+                safe_project=safe_project,
+                project_type=project_type,
+                user_prompt=user_prompt,
+                llm_raw_code=fixed_raw,
+                use_demo_files=used_demo_fix,
+                fill_missing_fallbacks=True,
+            )
+            exec_check = await run_safe_project_verification(
+                safe_project, project_type, target_node=target_node
+            )
+            bundle_preview = read_project_files_bundle(safe_project, max_chars_per_file=16000)
+            all_saved_v2 = list_project_files(safe_project)
+            coder_v2_report = (
+                f"=== FIȘIERE ACTUALIZATE (RUNDA DE CORECTARE) ===\n"
+                f"Folder: workspace/{safe_project}/\n"
+                + "\n".join(f"• workspace/{safe_project}/{fn}" for fn in all_saved_v2)
+                + f"\n\n{exec_check.format_report()}\n\n{bundle_preview}"
+            )
+            await manager.broadcast({"type": "status", "agent": "coder", "status": "done", "output": coder_v2_report})
             await handoff(
                 "coder",
                 "reviewer",
-                "Cod reparat v2",
-                "Gata fix-ul! Reviewer, verifică versiunea nouă!",
+                "Fișiere corectate v2",
+                "Gata corectura! Reviewer, verifică versiunea actualizată!",
             )
 
             await manager.broadcast({"type": "status", "agent": "reviewer", "status": "working"})
-            await shout("reviewer", "Re-verific versiunea reparată... 🧐")
-            review_out, _ = await call_llm(
-                "Ești un agent de review. Confirmă că problemele au fost rezolvate și rezumă calitatea codului.",
-                code_out,
+            await shout("reviewer", "Re-verific fișierele și compilarea actualizată... 🧐")
+            created_now = list_project_files(safe_project)
+            llm_review_v2, _ = await call_llm(
+                f"Ești agentul de Code Review pentru {spec['label']}. Confirmă rezolvarea problemelor și notează concluzia finală în română.",
+                f"Cerere: {user_prompt}\n{exec_check.format_report()}\nFișiere finale ({', '.join(created_now)}):\n{bundle_preview}",
                 provider,
                 agent_id="reviewer",
-                demo_role="reviewer_ok",
-                project_name=project_name,
+                demo_stage="reviewer_ok",
+                project_type=project_type,
+                project_name=safe_project,
             )
+            review_out = f"{llm_review_v2}\n\n{exec_check.format_report()}"
 
         await manager.broadcast({"type": "status", "agent": "reviewer", "status": "done", "output": review_out})
         await handoff(
             "reviewer",
             "messenger",
-            "Review aprobat",
-            "Cod aprobat! Mesaje, pregătește anunțul final!",
+            "Proiect validat",
+            "Totul e verificat și complet! Mesaje, pregătește rezumatul de lansare!",
         )
 
-        # 6. MESAJE
+        # 6. MESAJE (rezumat cu toate fișierele create și modul de rulare + deschidere VS Code)
         await manager.broadcast({"type": "status", "agent": "messenger", "status": "working"})
-        await shout("messenger", "Beep-boop! Redactez mesajul final! 🤖📱")
-        msg_out, _ = await call_llm(
-            "Ești un agent de mesaje. Redactează un mesaj scurt și clar cu statusul proiectului (gata de trimis pe WhatsApp).",
-            f"Proiect: {project_name}\nRezumat: {ideas_out[:300]}\nReview: {review_out[:300]}",
-            provider,
-            agent_id="messenger",
-            demo_role="messenger",
-            project_name=project_name,
-        )
-        await manager.broadcast({"type": "status", "agent": "messenger", "status": "done", "output": msg_out})
-        await shout("messenger", "Gata! Raportul proiectului este pregătit! 🎉")
-        if not os.getenv("SKIP_VSCODE_OPEN"):
-            open_in_vscode(project_name)
+        await shout("messenger", "Beep-boop! Pregătesc lista fișierelor și ghidul de rulare! 🤖📱")
+        final_files = list_project_files(safe_project)
 
-        # După câteva secunde, agenții revin treptat la viața autonomă din birou (păstrând output-ul în Inspector)
+        if provider == "demo" or used_demo_coder:
+            await asyncio.sleep(1.2)
+            msg_out = _demo_stage_text("messenger", project_type, user_prompt, safe_project, extra_files=final_files)
+        else:
+            msg_out, _ = await call_llm(
+                (
+                    "Ești agentul de Mesaje. Redactează în română un rezumat final scurt, clar și structurat care include obligatoriu:\n"
+                    "1. Tipul proiectului și scopul pe scurt\n"
+                    "2. Lista exactă a fișierelor create în `workspace/<project_name>/`\n"
+                    "3. Comenzile sau pașii clari de compilare / rulare."
+                ),
+                (
+                    f"Folder proiect: workspace/{safe_project}/\n"
+                    f"Tip detectat: {project_type.upper()} ({spec['label']})\n"
+                    f"Fișiere create pe disc: {', '.join(final_files)}\n"
+                    f"Recomandare rulare: {spec['run_hint']}\n"
+                    f"Concluzie Review: {review_out[:350]}"
+                ),
+                provider,
+                agent_id="messenger",
+                demo_stage="messenger",
+                project_type=project_type,
+                project_name=safe_project,
+            )
+
+        dispatch_results = await messenger_dispatcher.dispatch_all(
+            project_name=safe_project,
+            project_type=project_type,
+            files=final_files,
+            summary_text=msg_out,
+        )
+        dispatch_lines = "\n".join(r.status_line for r in dispatch_results)
+        vscode_status = open_in_vscode(safe_project)
+        final_messenger_output = f"{msg_out}\n\n{dispatch_lines}\n💻 {vscode_status}"
+        await manager.broadcast({"type": "status", "agent": "messenger", "status": "done", "output": final_messenger_output})
+        await shout("messenger", f"Proiectul {safe_project} ({project_type.upper()}) este gata! 🎉")
+
         await asyncio.sleep(5.0)
         for ag in AGENT_IDS:
             await manager.broadcast({
@@ -502,7 +778,7 @@ async def run_pipeline(user_prompt: str, project_name: str, provider: str):
             })
 
     except Exception as exc:
-        await shout("messenger", f"Pipeline oprit din cauza unei erori: {str(exc)[:60]} 💢")
+        await shout("messenger", f"Eroare în pipeline: {str(exc)[:65]} 💢")
 
 
 @app.get("/")
@@ -510,10 +786,29 @@ async def index():
     return FileResponse(FRONTEND_DIR / "index.html")
 
 
+@app.get("/api/nodes")
+async def get_registered_nodes():
+    return {
+        "default_node": os.getenv("EXECUTOR_TARGET", "laptop-local"),
+        "available_nodes": executor_router.list_nodes(),
+        "whatsapp_configured": bool(
+            os.getenv("WHATSAPP_WEBHOOK_URL", "").strip()
+            or os.getenv("MESSENGER_ENDPOINT_URL", "").strip()
+        ),
+    }
+
+
 @app.post("/api/start")
 async def start_pipeline(req: StartRequest):
-    asyncio.create_task(run_pipeline(req.prompt, req.project_name, req.provider))
-    return {"status": "started", "project_name": req.project_name}
+    asyncio.create_task(
+        run_pipeline(req.prompt, req.project_name, req.provider, target_node=req.target_node)
+    )
+    return {
+        "status": "started",
+        "project_name": sanitize_project_name(req.project_name),
+        "detected_type": detect_project_type(req.prompt),
+        "target_node": req.target_node or os.getenv("EXECUTOR_TARGET", "laptop-local"),
+    }
 
 
 @app.websocket("/ws")
@@ -532,7 +827,7 @@ async def ws_endpoint(websocket: WebSocket):
                     ag = raw.get("agent", "coder")
                     if ag in AGENT_IDS:
                         asyncio.create_task(
-                            trigger_angry_retry(ag, "Nu merge bucata asta, mai încerc o dată! 💢")
+                            trigger_angry_state(ag, "Nu merge bucata asta, mai încerc o dată! 💢")
                         )
     except WebSocketDisconnect:
         manager.disconnect(websocket)
