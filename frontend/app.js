@@ -1160,9 +1160,231 @@
     }
   }
 
-  function selectAgent(agentId) {
+  // ==========================================================================
+  // Mini-tab `Fișiere & Preview` + Buton `Rulează / Deschide Proiect`
+  // ==========================================================================
+  let currentProjectFiles = [];
+  let selectedFilePath = "";
+
+  function getCurrentProjectName() {
+    const raw = document.getElementById("projectName")?.value || "proiect_laptop";
+    return raw.trim() || "proiect_laptop";
+  }
+
+  function switchWorkspaceSubtab(tabName) {
+    const isPreview = tabName === "preview";
+    document.getElementById("subtabInspectorBtn")?.classList.toggle("active", !isPreview);
+    document.getElementById("subtabPreviewBtn")?.classList.toggle("active", isPreview);
+    document.getElementById("agentOutputPane")?.classList.toggle("hidden", isPreview);
+    document.getElementById("projectPreviewPane")?.classList.toggle("hidden", !isPreview);
+    if (isPreview) {
+      loadProjectFiles();
+    }
+  }
+
+  function renderProjectFilesPane() {
+    const badge = document.getElementById("filesCountBadge");
+    const tabsEl = document.getElementById("projectFileTabs");
+    const viewerEl = document.getElementById("projectFileContent");
+
+    if (badge) {
+      badge.textContent = String(currentProjectFiles.length);
+    }
+    if (!tabsEl || !viewerEl) return;
+
+    if (currentProjectFiles.length === 0) {
+      tabsEl.innerHTML = "";
+      viewerEl.textContent = `Niciun fișier generat încă în workspace/${getCurrentProjectName()}/.`;
+      return;
+    }
+
+    if (!currentProjectFiles.some((f) => f.path === selectedFilePath)) {
+      selectedFilePath = currentProjectFiles[0].path;
+    }
+
+    tabsEl.innerHTML = currentProjectFiles
+      .map(
+        (f) =>
+          `<button type="button" class="proj-file-btn ${
+            f.path === selectedFilePath ? "active" : ""
+          }" data-fpath="${escapeHtml(f.path)}">${escapeHtml(f.path)}</button>`
+      )
+      .join("");
+
+    tabsEl.querySelectorAll(".proj-file-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectedFilePath = btn.dataset.fpath;
+        renderProjectFilesPane();
+      });
+    });
+
+    const activeFile = currentProjectFiles.find((f) => f.path === selectedFilePath);
+    viewerEl.textContent = activeFile ? activeFile.content : "";
+  }
+
+  function syncProjectExistenceUI() {
+    const hasExisting = currentProjectFiles.some((f) => f.path.toLowerCase() !== "main_draft.txt");
+    const editBadge = document.getElementById("projectEditBadge");
+    const resetWrap = document.getElementById("resetProjectWrap");
+    const resetCheck = document.getElementById("resetProjectCheck");
+    const promptEl = document.getElementById("promptInput");
+    const startBtn = document.getElementById("startBtn");
+
+    const isResetting = Boolean(resetCheck?.checked);
+
+    if (editBadge) {
+      editBadge.classList.toggle("hidden", !hasExisting || isResetting);
+    }
+    if (resetWrap) {
+      resetWrap.classList.toggle("hidden", !hasExisting);
+    }
+    if (!hasExisting && resetCheck) {
+      resetCheck.checked = false;
+    }
+
+    if (promptEl) {
+      promptEl.placeholder =
+        hasExisting && !isResetting
+          ? "Ce vrei să modifici / adaugi la proiectul existent? (ex: adaugă scor maxim, repară bug...)"
+          : "Ce idee sau proiect vrei să dezvolte echipa AI?";
+    }
+    if (startBtn) {
+      startBtn.textContent = hasExisting && !isResetting ? "Actualizează Proiect" : "Pornește Echipa";
+    }
+  }
+
+  async function loadProjectFiles() {
+    const proj = getCurrentProjectName();
+    try {
+      const resp = await fetch(`/api/projects/${encodeURIComponent(proj)}/files`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      currentProjectFiles = Array.isArray(data.files) ? data.files : [];
+      renderProjectFilesPane();
+      syncProjectExistenceUI();
+    } catch (_err) {
+      // Ignorăm erorile tranzitorii de rețea
+    }
+  }
+
+  async function runCurrentProject() {
+    const proj = getCurrentProjectName();
+    const stdinVal = document.getElementById("projectStdinInput")?.value || "";
+    const outBox = document.getElementById("projectRunOutput");
+    const runBtn = document.getElementById("runProjectBtn");
+
+    switchWorkspaceSubtab("preview");
+    await loadProjectFiles();
+
+    if (outBox) {
+      outBox.classList.remove("error");
+      outBox.textContent = `⏳ Se pregătește rularea proiectului «${proj}»...`;
+    }
+    if (runBtn) runBtn.disabled = true;
+
+    try {
+      const resp = await fetch(`/api/projects/${encodeURIComponent(proj)}/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stdin: stdinVal }),
+      });
+      const res = await resp.json();
+
+      if (res.mode === "preview" && res.preview_url) {
+        window.open(res.preview_url, "_blank", "noopener");
+        if (outBox) {
+          outBox.classList.remove("error");
+          outBox.innerHTML =
+            `✅ Pagina / jocul a fost deschis pentru previzualizare!<br/>` +
+            `<a class="preview-open-link" href="${escapeHtml(res.preview_url)}" target="_blank" rel="noopener">` +
+            `🔗 Deschide ${escapeHtml(res.preview_url)} în tab nou</a>`;
+        }
+        addFeedLog(`🌐 Preview deschis pentru proiectul «${proj}»: ${res.preview_url}`, "handoff");
+      } else {
+        const lines = [];
+        if (res.command) lines.push(`$ ${res.command}`);
+        if (res.stdout && res.stdout.trim()) lines.push(res.stdout.trim());
+        if (res.stderr && res.stderr.trim()) lines.push(`[stderr]\n${res.stderr.trim()}`);
+        if (lines.length === 0) lines.push("(Execuție finalizată fără output în consolă)");
+
+        if (outBox) {
+          outBox.classList.toggle("error", !res.ok);
+          outBox.textContent = lines.join("\n\n");
+        }
+        addFeedLog(
+          `${res.ok ? "▶️" : "⚠️"} Execuție «${proj}» (${res.mode || "run"}) — cod ieșire: ${res.returncode ?? 0}`,
+          res.ok ? "handoff" : "angry"
+        );
+      }
+    } catch (err) {
+      if (outBox) {
+        outBox.classList.add("error");
+        outBox.textContent = `Eroare la apelarea /api/projects/${proj}/run: ${err}`;
+      }
+    } finally {
+      if (runBtn) runBtn.disabled = false;
+    }
+  }
+
+  document.getElementById("subtabInspectorBtn")?.addEventListener("click", () => {
+    switchWorkspaceSubtab("inspector");
+  });
+  document.getElementById("subtabPreviewBtn")?.addEventListener("click", () => {
+    switchWorkspaceSubtab("preview");
+  });
+  document.getElementById("refreshFilesBtn")?.addEventListener("click", () => {
+    loadProjectFiles();
+  });
+  document.getElementById("runProjectBtn")?.addEventListener("click", () => {
+    runCurrentProject();
+  });
+  let projCheckTimer = null;
+  document.getElementById("projectName")?.addEventListener("input", () => {
+    clearTimeout(projCheckTimer);
+    projCheckTimer = setTimeout(() => {
+      loadProjectFiles();
+    }, 220);
+  });
+  document.getElementById("projectName")?.addEventListener("change", () => {
+    loadProjectFiles();
+  });
+  document.getElementById("resetProjectCheck")?.addEventListener("change", () => {
+    syncProjectExistenceUI();
+  });
+
+  document.getElementById("newProjectBtn")?.addEventListener("click", async () => {
+    const nameInput = document.getElementById("projectName");
+    const resetCheck = document.getElementById("resetProjectCheck");
+    const promptEl = document.getElementById("promptInput");
+    let suggested = `proiect_${Math.floor(100 + Math.random() * 900)}`;
+    try {
+      const resp = await fetch("/api/projects-suggest");
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data.suggested_name) suggested = data.suggested_name;
+      }
+    } catch (_err) {
+      // Folosim numele generat local ca fallback
+    }
+    if (nameInput) nameInput.value = suggested;
+    if (resetCheck) resetCheck.checked = false;
+    currentProjectFiles = [];
+    renderProjectFilesPane();
+    syncProjectExistenceUI();
+    if (promptEl) {
+      promptEl.value = "";
+      promptEl.focus();
+    }
+    addFeedLog(`🆕 Pregătit pentru un proiect nou: «${suggested}»`, "chat");
+  });
+
+  function selectAgent(agentId, keepPreviewTab = false) {
     if (!agents[agentId]) return;
     selectedAgent = agentId;
+
+    if (!keepPreviewTab) {
+      switchWorkspaceSubtab("inspector");
+    }
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.agent === agentId);
@@ -1366,6 +1588,10 @@
           ag.activityLabel = "Sarcină finalizată ✅";
           addFeedLog(`✅ ${prof.name} (${ag.ws.label}) a finalizat etapa (done).`, "handoff");
 
+          if (msg.agent === "coder" || msg.agent === "messenger") {
+            loadProjectFiles();
+          }
+
           // Când `messenger` finalizează ultimul pas, pipeline-ul principal s-a încheiat
           if (msg.agent === "messenger") {
             isPipelineRunning = false;
@@ -1447,6 +1673,9 @@
     }
     const projectName = document.getElementById("projectName").value.trim() || "proiect_laptop";
     const provider = document.getElementById("providerSelect").value;
+    const resetCheck = document.getElementById("resetProjectCheck");
+    const resetProject = Boolean(resetCheck?.checked);
+    const hasExisting = currentProjectFiles.some((f) => f.path.toLowerCase() !== "main_draft.txt");
 
     // Curățăm output-urile anterioare pentru noua rulare
     for (const k of Object.keys(realOutputs)) delete realOutputs[k];
@@ -1455,13 +1684,27 @@
     renderInspectorContent(selectedAgent);
     syncStatusUI();
 
-    addFeedLog(`🚀 Proiect pornit: «${projectName}» (mod: ${provider}) — „${prompt}”`, "shout");
+    const modeMsg = resetProject
+      ? "resetare de la zero"
+      : hasExisting
+      ? "editare proiect existent"
+      : "proiect nou";
+    addFeedLog(`🚀 Pornit (${modeMsg}): «${projectName}» [${provider}] — „${prompt}”`, "shout");
+
+    if (resetCheck) resetCheck.checked = false;
 
     await fetch("/api/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt, project_name: projectName, provider }),
+      body: JSON.stringify({
+        prompt,
+        project_name: projectName,
+        provider,
+        reset_project: resetProject,
+      }),
     });
+
+    loadProjectFiles();
   });
 
   addFeedLog(
@@ -1470,5 +1713,6 @@
   );
   selectAgent("brainstorm");
   loadInitialEvolution();
+  loadProjectFiles();
   requestAnimationFrame(renderScene);
 })();

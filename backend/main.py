@@ -2,26 +2,41 @@ import asyncio
 import os
 import uuid
 from pathlib import Path
+from dotenv import load_dotenv
 import httpx
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env")
+load_dotenv()
+
 from evolution import (
     build_memory_context,
     get_evolution_state,
     record_project_run,
 )
+from notifiers import (
+    is_webhook_configured,
+    notification_service,
+)
 from tools import (
+    WORKSPACE_DIR,
+    clear_project_folder,
     detect_project_type,
     executor_router,
     generate_fallback_files,
+    get_project_files_with_content,
+    infer_project_type_from_files,
     list_project_files,
-    messenger_dispatcher,
+    next_available_project_name,
     open_in_vscode,
     parse_llm_files,
     read_project_files_bundle,
     remove_legacy_draft,
+    run_project_safely,
     run_safe_project_verification,
     sanitize_project_name,
     validate_project_files,
@@ -30,9 +45,11 @@ from tools import (
 
 app = FastAPI(title="AI Virtual Office - Isometric Multi-Agent Builder")
 
-FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+FRONTEND_DIR = ROOT_DIR / "frontend"
 FRONTEND_DIR.mkdir(parents=True, exist_ok=True)
+WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
+app.mount("/workspace", StaticFiles(directory=WORKSPACE_DIR), name="workspace")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
@@ -220,6 +237,11 @@ class StartRequest(BaseModel):
     project_name: str = "proiect_nou"
     provider: str = "auto"  # auto | gemini | ollama | demo
     target_node: str | None = None  # laptop-local | desktop-pc | raspberry-pi
+    reset_project: bool = False  # dacă e True, șterge folderul vechi și începe de la zero
+
+
+class RunProjectRequest(BaseModel):
+    stdin: str = ""
 
 
 async def _call_gemini(system_prompt: str, user_prompt: str) -> str:
@@ -418,17 +440,38 @@ def _save_coder_files(
     llm_raw_code: str,
     use_demo_files: bool,
     fill_missing_fallbacks: bool = False,
+    is_edit_mode: bool = False,
 ) -> list[str]:
     """Scrie fișierele reale ale proiectului în `workspace/<project_name>/` folosind `write_project_file`."""
     remove_legacy_draft(safe_project)
     spec = PROJECT_SPECS[project_type]
 
     if use_demo_files:
+        if is_edit_mode and list_project_files(safe_project):
+            # În modul Demo pe un proiect existent, păstrăm fișierele existente și notăm iterația în README.md
+            readme_existing = ""
+            readme_path = WORKSPACE_DIR / safe_project / "README.md"
+            if readme_path.exists():
+                readme_existing = readme_path.read_text(encoding="utf-8", errors="replace").rstrip() + "\n\n"
+            else:
+                readme_existing = f"# {safe_project}\n\n"
+            updated_readme = readme_existing + f"## Actualizare iterativă\n- Cerință aplicată: {user_prompt.strip()}\n"
+            return [write_project_file(safe_project, "README.md", updated_readme)]
+
         files_map = generate_fallback_files(project_type, user_prompt, safe_project)
         saved_messages = [write_project_file(safe_project, rel, body) for rel, body in files_map.items()]
         return saved_messages
 
-    files_map = parse_llm_files(llm_raw_code, default_primary_file=spec["primary_file"])
+    fallback_primary = None if is_edit_mode else spec["primary_file"]
+    files_map = parse_llm_files(llm_raw_code, default_primary_file=fallback_primary)
+    if not files_map and llm_raw_code.strip():
+        # Dacă în edit mode LLM-ul a returnat un singur fișier fără antet, deducem ținta în siguranță
+        existing = list_project_files(safe_project)
+        if len(existing) == 1:
+            files_map = parse_llm_files(llm_raw_code, default_primary_file=existing[0])
+        else:
+            files_map = parse_llm_files(llm_raw_code, default_primary_file=spec["primary_file"])
+
     saved_messages: list[str] = []
     for rel_path, content in files_map.items():
         saved_messages.append(write_project_file(safe_project, rel_path, content))
@@ -456,24 +499,62 @@ async def run_pipeline(
     project_name: str,
     provider: str,
     target_node: str | None = None,
+    reset_project: bool = False,
 ):
     safe_project = sanitize_project_name(project_name)
-    project_type = detect_project_type(user_prompt)
+
+    if reset_project:
+        clear_project_folder(safe_project)
+
+    existing_files = [f for f in list_project_files(safe_project) if f.lower() != "main_draft.txt"]
+    is_edit_mode = len(existing_files) > 0
+    existing_bundle = (
+        read_project_files_bundle(safe_project, max_chars_per_file=14000)
+        if is_edit_mode
+        else ""
+    )
+
+    project_type = (
+        infer_project_type_from_files(safe_project, fallback_prompt=user_prompt)
+        if is_edit_mode
+        else detect_project_type(user_prompt)
+    )
     spec = PROJECT_SPECS[project_type]
     memory_ctx = build_memory_context(project_type)
     had_retry = False
+
+    edit_header_note = (
+        f"MOD EDITARE / ÎMBUNĂTĂȚIRE PROIECT EXISTENT (`workspace/{safe_project}/`):\n"
+        f"Proiectul există deja și conține fișierele: {', '.join(existing_files)}.\n"
+        f"REGULĂ CRITICĂ: Modifică și extinde codul existent conform noii cereri («{user_prompt}»), "
+        f"PĂSTRÂND tot ce funcționează deja în proiect (fără a șterge funcționalități existente)!\n"
+        if is_edit_mode
+        else ""
+    )
 
     try:
         for ag in AGENT_IDS:
             await manager.broadcast({"type": "status", "agent": ag, "status": "idle"})
 
-        # 1. BRAINSTORMING (2 ramuri în paralel adaptate tipului detectat)
+        # 1. BRAINSTORMING (2 ramuri în paralel adaptate tipului detectat și modului nou / editare)
         await manager.broadcast({"type": "status", "agent": "brainstorm", "status": "working"})
-        await shout("brainstorm", f"Tip detectat: {project_type.upper()}! Scot idei tehnice și de UX! 💡")
+        if reset_project:
+            await shout("brainstorm", f"Am resetat {safe_project}! Pornim de la zero pe {project_type.upper()}! 🧹💡")
+        elif is_edit_mode:
+            await shout("brainstorm", f"Extindem proiectul existent {safe_project} ({project_type.upper()})! ✏️💡")
+        else:
+            await shout("brainstorm", f"Tip detectat: {project_type.upper()}! Scot idei tehnice și de UX! 💡")
+
+        brainstorm_input = (
+            f"Cerere de modificare/extindere: {user_prompt}\nFișiere existente în proiect: {', '.join(existing_files)}"
+            if is_edit_mode
+            else user_prompt
+        )
         (b_tech, _), (b_ux, _) = await asyncio.gather(
             call_llm(
-                f"Ești agentul de brainstorming tehnic pentru un proiect de tip {spec['label']}. {spec['tech_focus']} Răspunde concis în română.",
-                user_prompt,
+                f"Ești agentul de brainstorming tehnic pentru un proiect de tip {spec['label']}. "
+                f"{edit_header_note}{spec['tech_focus']} Răspunde concis în română.",
+                brainstorm_input,
                 provider,
                 agent_id="brainstorm",
                 demo_stage="brainstorm_tech",
@@ -481,8 +562,9 @@ async def run_pipeline(
                 project_name=safe_project,
             ),
             call_llm(
-                f"Ești agentul de brainstorming UX & funcționalități pentru {spec['label']}. {spec['ux_focus']} Răspunde concis în română.",
-                user_prompt,
+                f"Ești agentul de brainstorming UX & funcționalități pentru {spec['label']}. "
+                f"{edit_header_note}{spec['ux_focus']} Răspunde concis în română.",
+                brainstorm_input,
                 provider,
                 agent_id=None,
                 demo_stage="brainstorm_ux",
@@ -490,8 +572,9 @@ async def run_pipeline(
                 project_name=safe_project,
             ),
         )
+        mode_tag = "EDITARE PROIECT EXISTENT" if is_edit_mode else "PROIECT NOU"
         brainstorm_out = (
-            f"=== TIP DETECTAT: {project_type.upper()} ({spec['label']}) ===\n\n"
+            f"=== MOD: {mode_tag} | TIP: {project_type.upper()} ({spec['label']}) ===\n\n"
             f"=== TEHNIC ===\n{b_tech}\n\n"
             f"=== FUNCȚIONALITĂȚI & CAZURI DE TEST ===\n{b_ux}"
         )
@@ -500,16 +583,17 @@ async def run_pipeline(
             "brainstorm",
             "ideas",
             f"Idei ({project_type.upper()})",
-            "Am scos ideile! Idei Proiect, definește conceptul optim!",
+            "Am scos ideile! Idei Proiect, definește direcția actualizării!" if is_edit_mode else "Am scos ideile! Idei Proiect, definește conceptul optim!",
         )
 
         # 2. IDEI DE PROIECT
         await manager.broadcast({"type": "status", "agent": "ideas", "status": "working"})
-        await shout("ideas", f"Structurez conceptul pentru proiectul {project_type.upper()}! 🎯")
+        await shout("ideas", f"Structurez {'îmbunătățirile' if is_edit_mode else 'conceptul'} pentru {safe_project}! 🎯")
         ideas_out, _ = await call_llm(
             (
                 f"Ești agentul Idei Proiect specializat pe {spec['label']}. "
-                f"Alege și sintetizează conceptul optim și specificațiile cheie în română."
+                f"{edit_header_note}"
+                f"Sintetizează clar modificările/funcționalitățile ce vor fi implementate în română."
             ),
             f"Cerere utilizator: {user_prompt}\n\nBrainstorming:\n{brainstorm_out}",
             provider,
@@ -522,22 +606,30 @@ async def run_pipeline(
         await handoff(
             "ideas",
             "planner",
-            "Concept structurat",
-            "Avem specificația! Planificare, stabilește fișierele și pașii!",
+            "Specificație actualizare" if is_edit_mode else "Concept structurat",
+            "Avem specificația! Planificare, stabilește modificările pe fișiere!",
         )
 
-        # 3. PLANIFICARE (ține cont de memoria pe termen lung a echipei)
-        req_files_str = ", ".join(spec["required_files"])
+        # 3. PLANIFICARE (primește codul existent + memoria pe termen lung a echipei)
+        req_files_str = ", ".join(existing_files if is_edit_mode else spec["required_files"])
         await manager.broadcast({"type": "status", "agent": "planner", "status": "working"})
-        await shout("planner", f"Planific arhitectura și fișierele ({req_files_str})! 📐")
+        await shout("planner", f"Analizez structura și planific pașii pe ({req_files_str})! 📐")
+        planner_user_input = (
+            f"Cerere nouă de aplicat pe proiectul existent: {user_prompt}\n\n"
+            f"Specificație:\n{ideas_out}\n\n"
+            f"Conținutul actual al fișierelor din workspace/{safe_project}/:\n{existing_bundle}"
+            if is_edit_mode
+            else f"Cerere: {user_prompt}\n\nConcept:\n{ideas_out}"
+        )
         plan_raw, used_demo_plan = await call_llm(
             (
-                f"Ești agentul de Planificare pentru {spec['label']}. "
-                f"Creează un plan clar în pași numerotați și lista exactă de fișiere ce vor fi create în workspace/{safe_project}/ "
-                f"(incluzând obligatoriu: {req_files_str}).\n\n"
+                f"Ești agentul de Planificare pentru {spec['label']}.\n"
+                f"{edit_header_note}"
+                f"Creează un plan clar în pași numerotați cu modificările exacte pe fișierele din workspace/{safe_project}/ "
+                f"(asigurând prezența: {', '.join(spec['required_files'])}).\n\n"
                 f"{memory_ctx}"
             ),
-            f"Cerere: {user_prompt}\n\nConcept:\n{ideas_out}",
+            planner_user_input,
             provider,
             agent_id="planner",
             demo_stage="planner",
@@ -549,27 +641,48 @@ async def run_pipeline(
         await handoff(
             "planner",
             "coder",
-            "Plan multi-fișier",
-            "Gata planul, Coding, scrie fișierele reale în workspace!",
+            "Plan modificare cod" if is_edit_mode else "Plan multi-fișier",
+            "Gata planul, Coding, actualizează fișierele din workspace!" if is_edit_mode else "Gata planul, Coding, scrie fișierele reale în workspace!",
         )
 
-        # 4. CODING (scrie mai multe fișiere reale în workspace/<project_name>/ ținând cont de lecțiile anterioare)
+        # 4. CODING (modifică/extinde fișierele existente sau scrie proiectul nou în workspace/<project_name>/)
         await manager.broadcast({"type": "status", "agent": "coder", "status": "working"})
-        await shout("coder", f"Generez fișierele reale ({req_files_str}) în workspace! ⌨️")
+        await shout(
+            "coder",
+            f"Actualizez și extind fișierele existente în {safe_project}! ⌨️"
+            if is_edit_mode
+            else f"Generez fișierele reale ({req_files_str}) în workspace! ⌨️",
+        )
 
         if provider == "demo":
             await asyncio.sleep(1.6)
             code_raw = ""
             used_demo_coder = True
         else:
+            coder_edit_rules = (
+                f"{edit_header_note}"
+                f"Re-emite conținutul COMPLET și actualizat pentru fiecare fișier pe care îl modifici sau îl adaugi "
+                f"(nu folosi niciodată comentarii de tipul '// restul codului rămâne la fel').\n"
+                if is_edit_mode
+                else ""
+            )
+            coder_user_input = (
+                f"Proiect existent: {safe_project}\n"
+                f"Noua cerință a utilizatorului: {user_prompt}\n\n"
+                f"Plan de modificare:\n{plan_out}\n\n"
+                f"FIȘIERE EXISTENTE ÎN WORKSPACE (modifică/extinde păstrând ce funcționează deja):\n{existing_bundle}"
+                if is_edit_mode
+                else f"Proiect: {safe_project}\nCerere inițială: {user_prompt}\n\nPlan de implementare:\n{plan_out}"
+            )
             code_raw, used_demo_coder = await call_llm(
                 (
                     f"Ești agentul de Coding expert în {spec['label']}.\n"
+                    f"{coder_edit_rules}"
                     f"{spec['coder_rules']}\n\n"
                     f"{memory_ctx}\n\n"
                     f"{MULTI_FILE_FORMAT_GUIDE}"
                 ),
-                f"Proiect: {safe_project}\nCerere inițială: {user_prompt}\n\nPlan de implementare:\n{plan_out}",
+                coder_user_input,
                 provider,
                 agent_id="coder",
                 demo_stage="coder",
@@ -584,6 +697,7 @@ async def run_pipeline(
             llm_raw_code=code_raw,
             use_demo_files=used_demo_coder,
             fill_missing_fallbacks=False,
+            is_edit_mode=is_edit_mode,
         )
         exec_check = await run_safe_project_verification(
             safe_project, project_type, target_node=target_node
@@ -624,11 +738,17 @@ async def run_pipeline(
                 if static_issues
                 else "Toate fișierele obligatorii există și au trecut validarea locală de sintaxă/compilare."
             )
+            before_snapshot = (
+                f"\n\n=== SNAPSHOT COD ANTERIOR (pentru verificarea păstrării funcționalităților existente) ===\n{existing_bundle[:5500]}"
+                if is_edit_mode
+                else ""
+            )
             llm_review, _ = await call_llm(
                 (
                     f"Ești agentul exigent de Code Review pentru un proiect de tip {spec['label']}.\n"
+                    f"{edit_header_note}"
                     f"Verifică dacă fișierele acoperă complet cerința utilizatorului și regulile ({spec['coder_rules']}).\n"
-                    f"Dacă există erori de compilare/execuție, funcționalități lipsă sau fișiere lipsă, "
+                    f"Dacă există erori de compilare/execuție, funcționalități lipsă, regresie față de codul existent sau fișiere lipsă, "
                     f"începe răspunsul EXACT cu '[RETRY]' și listează clar ce trebuie corectat de `coder`.\n"
                     f"Dacă totul este complet și funcțional, începe răspunsul EXACT cu '[OK]' și rezumă calitatea soluției "
                     f"(incluzând o regulă practică de reținut pentru proiectele viitoare).\n\n"
@@ -639,6 +759,7 @@ async def run_pipeline(
                     f"{issues_note}\n\n"
                     f"{exec_check.format_report()}\n\n"
                     f"Fișierele curente din workspace/{safe_project}/:\n{bundle_preview}"
+                    f"{before_snapshot}"
                 ),
                 provider,
                 agent_id="reviewer",
@@ -702,6 +823,7 @@ async def run_pipeline(
                 llm_raw_code=fixed_raw,
                 use_demo_files=used_demo_fix,
                 fill_missing_fallbacks=True,
+                is_edit_mode=is_edit_mode,
             )
             exec_check = await run_safe_project_verification(
                 safe_project, project_type, target_node=target_node
@@ -791,11 +913,13 @@ async def run_pipeline(
             f"(Proiecte totale: {evo_state['total_projects']} • Lecție nouă: „{lesson_saved}”)"
         )
 
-        dispatch_results = await messenger_dispatcher.dispatch_all(
+        dispatch_results = await notification_service.notify_project_done(
             project_name=safe_project,
-            project_type=project_type,
+            language=project_type,
+            review_notes=review_out,
             files=final_files,
             summary_text=msg_out,
+            had_retry=had_retry,
         )
         dispatch_lines = "\n".join(r.status_line for r in dispatch_results)
         vscode_status = open_in_vscode(safe_project)
@@ -831,22 +955,62 @@ async def get_registered_nodes():
     return {
         "default_node": os.getenv("EXECUTOR_TARGET", "laptop-local"),
         "available_nodes": executor_router.list_nodes(),
-        "whatsapp_configured": bool(
-            os.getenv("WHATSAPP_WEBHOOK_URL", "").strip()
-            or os.getenv("MESSENGER_ENDPOINT_URL", "").strip()
-        ),
+        "gemini_configured": bool(GEMINI_API_KEY),
+        "webhook_configured": is_webhook_configured(),
+        "whatsapp_configured": is_webhook_configured(),
     }
+
+
+@app.get("/api/projects/{project_name}/files")
+async def api_list_project_files(project_name: str):
+    return get_project_files_with_content(project_name)
+
+
+@app.post("/api/projects/{project_name}/run")
+async def api_run_project(
+    project_name: str,
+    req: RunProjectRequest | None = Body(default=None),
+):
+    stdin_val = req.stdin if req else ""
+    return await run_project_safely(project_name, stdin_text=stdin_val, timeout_sec=5.0)
+
+
+@app.get("/api/projects-suggest")
+async def api_suggest_project_name():
+    return {"suggested_name": next_available_project_name("proiect_nou")}
+
+
+@app.post("/api/projects/{project_name}/reset")
+async def api_reset_project(project_name: str):
+    msg = clear_project_folder(project_name)
+    return {"status": "reset", "project_name": sanitize_project_name(project_name), "message": msg}
 
 
 @app.post("/api/start")
 async def start_pipeline(req: StartRequest):
+    safe_proj = sanitize_project_name(req.project_name)
+    existing_before = [] if req.reset_project else [f for f in list_project_files(safe_proj) if f.lower() != "main_draft.txt"]
+    is_editing = len(existing_before) > 0
+    detected = (
+        infer_project_type_from_files(safe_proj, fallback_prompt=req.prompt)
+        if is_editing
+        else detect_project_type(req.prompt)
+    )
     asyncio.create_task(
-        run_pipeline(req.prompt, req.project_name, req.provider, target_node=req.target_node)
+        run_pipeline(
+            req.prompt,
+            req.project_name,
+            req.provider,
+            target_node=req.target_node,
+            reset_project=req.reset_project,
+        )
     )
     return {
         "status": "started",
-        "project_name": sanitize_project_name(req.project_name),
-        "detected_type": detect_project_type(req.prompt),
+        "project_name": safe_proj,
+        "detected_type": detected,
+        "edit_mode": is_editing,
+        "reset_project": req.reset_project,
         "target_node": req.target_node or os.getenv("EXECUTOR_TARGET", "laptop-local"),
     }
 

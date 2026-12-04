@@ -19,7 +19,19 @@
         <option value="gemini">Mod: Gemini API</option>
         <option value="ollama">Mod: Ollama Local</option>
       </select>
-      <input type="text" id="projectName" value="proiect_laptop" placeholder="Nume folder" />
+      <div class="project-group">
+        <input type="text" id="projectName" value="proiect_laptop" placeholder="Nume folder" />
+        <span id="projectEditBadge" class="proj-edit-badge hidden" title="Proiectul există deja în workspace/ — agenții vor modifica și extinde fișierele existente">
+          ✏️ Mod editare proiect existent
+        </span>
+        <label id="resetProjectWrap" class="reset-check-wrap hidden" title="Dacă bifezi, șterge folderul vechi și începe complet de la zero">
+          <input type="checkbox" id="resetProjectCheck" />
+          <span>De la zero</span>
+        </label>
+        <button type="button" id="newProjectBtn" class="new-proj-btn" title="Comută pe un nume de proiect nou pentru a începe separat">
+          + Proiect Nou
+        </button>
+      </div>
       <input type="text" id="promptInput" placeholder="Ce idee sau proiect vrei să dezvolte echipa AI?" />
       <button id="startBtn">Pornește Echipa</button>
     </div>
@@ -78,10 +90,33 @@
         </details>
       </div>
 
-      <div class="output-section">
-        <div class="section-label">📄 Output Agent (click pe personaj, birou sau tab)</div>
+      <div class="workspace-subtabs">
+        <button type="button" id="subtabInspectorBtn" class="subtab-btn active">📄 Output Agent</button>
+        <button type="button" id="subtabPreviewBtn" class="subtab-btn">
+          📂 Fișiere &amp; Preview <span id="filesCountBadge" class="count-pill">0</span>
+        </button>
+      </div>
+
+      <div id="agentOutputPane" class="output-section">
         <div id="inspectorFiles" class="saved-files-bar hidden"></div>
         <pre id="inspectorOutput">Apasă pe un birou / personaj din cameră sau pornește un proiect sus ca să urmărești echipa în acțiune...</pre>
+      </div>
+
+      <div id="projectPreviewPane" class="preview-section hidden">
+        <div class="preview-toolbar">
+          <button type="button" id="runProjectBtn" class="run-proj-btn">▶️ Rulează / Deschide Proiect</button>
+          <button type="button" id="refreshFilesBtn" class="refresh-files-btn" title="Reîncarcă fișierele proiectului">🔄</button>
+        </div>
+        <input
+          type="text"
+          id="projectStdinInput"
+          class="stdin-input"
+          placeholder="Input stdin opțional pt. C / Python (ex: 3 3  1 2 3 ...)"
+        />
+        <div id="projectFileTabs" class="project-file-tabs"></div>
+        <pre id="projectFileContent" class="project-file-viewer">Niciun fișier încărcat încă pentru proiectul selectat.</pre>
+        <div class="section-label">🖥️ Consolă Execuție / Link Preview</div>
+        <div id="projectRunOutput" class="project-run-output">Apasă „Rulează / Deschide Proiect” pentru a executa codul sau a deschide pagina/jocul.</div>
       </div>
 
       <div class="feed-section">

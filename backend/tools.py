@@ -138,6 +138,60 @@ def remove_legacy_draft(project_name: str) -> None:
             pass
 
 
+def clear_project_folder(project_name: str) -> str:
+    """Șterge în siguranță conținutul folderului `workspace/<project_name>/` pentru pornirea de la zero."""
+    safe_project = sanitize_project_name(project_name)
+    target = _safe_path(safe_project)
+    if target == WORKSPACE_DIR or target.parent != WORKSPACE_DIR:
+        raise ValueError("Resetare interzisă în afara unui sub-proiect din workspace!")
+    if target.exists() and target.is_dir():
+        shutil.rmtree(target)
+    return f"Folderul workspace/{safe_project}/ a fost șters pentru reînceperea de la zero."
+
+
+def infer_project_type_from_files(project_name: str, fallback_prompt: str = "") -> str:
+    """
+    Deduce tipul unui proiect existent din fișierele deja aflate în `workspace/<project_name>/`,
+    astfel încât cererile ulterioare (ex: 'adaugă scor maxim', 'optimizează algoritmul') să păstreze stack-ul.
+    """
+    existing = [f for f in list_project_files(project_name) if f.lower() != "main_draft.txt"]
+    if not existing:
+        return detect_project_type(fallback_prompt)
+
+    lower_set = {f.lower() for f in existing}
+    if "build_exe.bat" in lower_set:
+        return "exe"
+    if "game.js" in lower_set:
+        return "game"
+    if "index.html" in lower_set:
+        safe_project = sanitize_project_name(project_name)
+        for jf in existing:
+            if jf.lower().endswith(".js"):
+                txt = _safe_path(f"{safe_project}/{jf}").read_text(encoding="utf-8", errors="replace").lower()
+                if "requestanimationframe" in txt and ("gamecanvas" in txt or "gameover" in txt):
+                    return "game"
+        return "web"
+    if any(f.endswith(".c") for f in lower_set):
+        return "c"
+    if any(f.endswith(".py") for f in lower_set):
+        prompt_type = detect_project_type(fallback_prompt)
+        return "exe" if prompt_type == "exe" else "python"
+    return detect_project_type(fallback_prompt)
+
+
+def next_available_project_name(prefix: str = "proiect_nou") -> str:
+    safe_prefix = sanitize_project_name(prefix)
+    if not (_safe_path(safe_prefix).exists() and list_project_files(safe_prefix)):
+        return safe_prefix
+    idx = 2
+    while idx < 999:
+        cand = f"{safe_prefix}_{idx}"
+        if not (_safe_path(cand).exists() and list_project_files(cand)):
+            return cand
+        idx += 1
+    return f"{safe_prefix}_nou"
+
+
 def write_project_file(project_name: str, file_path: str, content: str) -> str:
     safe_project = sanitize_project_name(project_name)
     safe_rel = _sanitize_rel_file(file_path)
@@ -1526,3 +1580,275 @@ class MessengerDispatcher:
 
 
 messenger_dispatcher = MessengerDispatcher()
+
+
+# ============================================================================
+# Listare Fișiere cu Conținut & Rulare / Previzualizare Rapidă în Interfața Web
+# ============================================================================
+BINARY_EXTENSIONS = {".exe", ".dll", ".obj", ".o", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".zip", ".pdf"}
+
+
+def get_project_files_with_content(project_name: str, max_bytes_per_file: int = 200_000) -> dict:
+    safe_project = sanitize_project_name(project_name)
+    proj_dir = _safe_path(safe_project)
+    if not proj_dir.exists():
+        return {
+            "project_name": safe_project,
+            "exists": False,
+            "has_index_html": False,
+            "preview_url": None,
+            "files": [],
+        }
+
+    rel_files = list_project_files(safe_project)
+    index_rel = next((f for f in rel_files if f.lower() == "index.html"), None)
+    entries: list[dict] = []
+
+    for rel in rel_files:
+        full_path = _safe_path(f"{safe_project}/{rel}")
+        size = full_path.stat().st_size if full_path.exists() else 0
+        ext = full_path.suffix.lower()
+        if ext in BINARY_EXTENSIONS:
+            content = f"[Fișier binar `{rel}` — {size} bytes]"
+        else:
+            raw_bytes = full_path.read_bytes()[:max_bytes_per_file]
+            content = raw_bytes.decode("utf-8", errors="replace")
+            if size > max_bytes_per_file:
+                content += "\n... [conținut trunchiat pentru afișare]"
+        entries.append({
+            "path": rel,
+            "size": size,
+            "content": content,
+        })
+
+    return {
+        "project_name": safe_project,
+        "exists": True,
+        "has_index_html": index_rel is not None,
+        "preview_url": f"/workspace/{safe_project}/{index_rel}" if index_rel else None,
+        "files": entries,
+    }
+
+
+def _run_project_sync(project_name: str, stdin_text: str = "", timeout_sec: float = 5.0) -> dict:
+    safe_project = sanitize_project_name(project_name)
+    proj_dir = _safe_path(safe_project)
+    if not proj_dir.exists():
+        return {
+            "ok": False,
+            "mode": "missing",
+            "project_name": safe_project,
+            "preview_url": None,
+            "command": "",
+            "stdout": "",
+            "stderr": f"Folderul `workspace/{safe_project}/` nu există încă. Pornește mai întâi generarea proiectului!",
+            "returncode": -1,
+        }
+
+    rel_files = list_project_files(safe_project)
+    if not rel_files:
+        return {
+            "ok": False,
+            "mode": "empty",
+            "project_name": safe_project,
+            "preview_url": None,
+            "command": "",
+            "stdout": "",
+            "stderr": f"Folderul `workspace/{safe_project}/` nu conține încă fișiere generate.",
+            "returncode": -1,
+        }
+
+    lower_map = {f.lower(): f for f in rel_files}
+
+    # 1. Proiecte Web sau Jocuri 2D cu `index.html` -> URL direct de preview
+    if "index.html" in lower_map:
+        idx_file = lower_map["index.html"]
+        preview_url = f"/workspace/{safe_project}/{idx_file}"
+        return {
+            "ok": True,
+            "mode": "preview",
+            "project_name": safe_project,
+            "preview_url": preview_url,
+            "command": f"Preview Browser: {preview_url}",
+            "stdout": f"Pagina/jocul `{idx_file}` este gata de previzualizare la {preview_url}",
+            "stderr": "",
+            "returncode": 0,
+        }
+
+    # 2. Proiecte C (`main.c` sau alte surse `.c`) -> compilare cu `gcc` + execuție 5s
+    c_files = [f for f in rel_files if f.lower().endswith(".c")]
+    if "main.c" in lower_map or c_files:
+        gcc_bin = shutil.which("gcc")
+        if not gcc_bin:
+            return {
+                "ok": False,
+                "mode": "c",
+                "project_name": safe_project,
+                "preview_url": None,
+                "command": "gcc main.c -o app",
+                "stdout": "",
+                "stderr": "Compilatorul `gcc` nu este disponibil în PATH pe acest laptop.",
+                "returncode": -1,
+            }
+
+        env = os.environ.copy()
+        gcc_dir = str(Path(gcc_bin).resolve().parent)
+        env["PATH"] = f"{gcc_dir}{os.pathsep}{env.get('PATH', '')}"
+        ordered_c = [lower_map["main.c"]] + [f for f in c_files if f.lower() != "main.c"] if "main.c" in lower_map else c_files
+        c_src_text = (_safe_path(f"{safe_project}/{ordered_c[0]}")).read_text(encoding="utf-8", errors="replace")
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="ai_run_c_") as tmpdir:
+                bin_name = "run_c_app.exe" if os.name == "nt" else "run_c_app"
+                bin_path = Path(tmpdir) / bin_name
+                compile_cmd = [gcc_bin, "-std=c11", "-Wall", "-Wextra", *ordered_c, "-o", str(bin_path)]
+                comp_proc = subprocess.run(
+                    compile_cmd,
+                    cwd=str(proj_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=12.0,
+                    shell=False,
+                )
+                if comp_proc.returncode != 0:
+                    return {
+                        "ok": False,
+                        "mode": "c",
+                        "project_name": safe_project,
+                        "preview_url": None,
+                        "command": f"gcc -std=c11 -Wall -Wextra {' '.join(ordered_c)}",
+                        "stdout": comp_proc.stdout,
+                        "stderr": comp_proc.stderr or "Eroare la compilarea cu gcc.",
+                        "returncode": comp_proc.returncode,
+                    }
+
+                run_args = [str(bin_path)]
+                effective_stdin = stdin_text
+                stdin_note = ""
+                if not stdin_text.strip():
+                    if "--demo" in c_src_text:
+                        run_args.append("--demo")
+                    elif "scanf" in c_src_text:
+                        effective_stdin = "3 3\n4 9 2\n3 5 7\n8 1 6\n"
+                        stdin_note = "[Input automat trimis pe stdin: 3x3 matrice de test]\n"
+
+                run_proc = subprocess.run(
+                    run_args,
+                    cwd=str(proj_dir),
+                    env=env,
+                    input=effective_stdin,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    shell=False,
+                )
+                return {
+                    "ok": run_proc.returncode == 0,
+                    "mode": "c",
+                    "project_name": safe_project,
+                    "preview_url": None,
+                    "command": f"gcc {' '.join(ordered_c)} && ./{bin_name}" + (" --demo" if "--demo" in run_args else ""),
+                    "stdout": stdin_note + (run_proc.stdout or ""),
+                    "stderr": run_proc.stderr or "",
+                    "returncode": run_proc.returncode,
+                }
+        except subprocess.TimeoutExpired as exc:
+            return {
+                "ok": False,
+                "mode": "c",
+                "project_name": safe_project,
+                "preview_url": None,
+                "command": f"gcc {' '.join(ordered_c)} && run",
+                "stdout": (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
+                "stderr": f"Execuția programului C a depășit limita de {timeout_sec:.0f} secunde (posibilă așteptare de input).",
+                "returncode": -2,
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "mode": "c",
+                "project_name": safe_project,
+                "preview_url": None,
+                "command": "gcc ...",
+                "stdout": "",
+                "stderr": f"Eroare la lansarea compilatorului C: {exc}",
+                "returncode": -1,
+            }
+
+    # 3. Proiecte Python (`main.py` sau alt script `.py`) -> subprocess izolat 5s fără input blocant
+    py_files = [f for f in rel_files if f.lower().endswith(".py")]
+    if py_files:
+        entry_py = lower_map.get("main.py") or lower_map.get("app.py") or py_files[0]
+        py_src = (_safe_path(f"{safe_project}/{entry_py}")).read_text(encoding="utf-8", errors="replace")
+        py_exec = shutil.which("py") or shutil.which("python") or sys.executable
+
+        run_cmd = [py_exec, entry_py]
+        disp_exec = Path(py_exec).stem
+        if not stdin_text.strip():
+            if "tkinter" in py_src and "--check" in py_src:
+                run_cmd.append("--check")
+            elif "--demo" in py_src and "argparse" in py_src:
+                run_cmd.append("--demo")
+
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        try:
+            proc = subprocess.run(
+                run_cmd,
+                cwd=str(proj_dir),
+                env=env,
+                input=stdin_text,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                shell=False,
+            )
+            return {
+                "ok": proc.returncode == 0,
+                "mode": "python",
+                "project_name": safe_project,
+                "preview_url": None,
+                "command": f"{disp_exec} {' '.join(run_cmd[1:])}",
+                "stdout": proc.stdout or "",
+                "stderr": proc.stderr or "",
+                "returncode": proc.returncode,
+            }
+        except subprocess.TimeoutExpired as exc:
+            return {
+                "ok": False,
+                "mode": "python",
+                "project_name": safe_project,
+                "preview_url": None,
+                "command": f"{disp_exec} {' '.join(run_cmd[1:])}",
+                "stdout": (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
+                "stderr": f"Execuția scriptului `{entry_py}` a fost oprită automat după {timeout_sec:.0f} secunde (timeout).",
+                "returncode": -2,
+            }
+        except OSError as exc:
+            return {
+                "ok": False,
+                "mode": "python",
+                "project_name": safe_project,
+                "preview_url": None,
+                "command": f"python {entry_py}",
+                "stdout": "",
+                "stderr": f"Nu s-a putut rula scriptul Python: {exc}",
+                "returncode": -1,
+            }
+
+    return {
+        "ok": False,
+        "mode": "unsupported",
+        "project_name": safe_project,
+        "preview_url": None,
+        "command": "",
+        "stdout": "",
+        "stderr": f"Nu există un punct de intrare rulabil automat (`index.html`, `main.py` sau `main.c`) în `{safe_project}`.",
+        "returncode": -1,
+    }
+
+
+async def run_project_safely(project_name: str, stdin_text: str = "", timeout_sec: float = 5.0) -> dict:
+    return await asyncio.to_thread(_run_project_sync, project_name, stdin_text, timeout_sec)
